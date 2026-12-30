@@ -1,28 +1,45 @@
 package com.personal.tiktokmp3bot
 
 import android.Manifest
+import android.app.Dialog
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.drawable.ColorDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
+import android.view.Gravity
 import android.view.View
+import android.view.ViewGroup
+import android.view.Window
+import android.widget.LinearLayout
+import android.widget.MediaController
+import android.widget.TextView
 import android.widget.Toast
+import android.widget.VideoView
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.appcompat.widget.AppCompatButton
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
+import androidx.recyclerview.widget.LinearLayoutManager
 import com.personal.tiktokmp3bot.databinding.ActivityMainBinding
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class MainActivity : AppCompatActivity() {
+    private enum class Tab { BASIC, QUEUE, ADVANCED }
+
     private lateinit var b: ActivityMainBinding
+    private lateinit var engine: BotEngine
+    private lateinit var queueAdapter: QueueAdapter
     private var pendingApkUrl: String = ""
     private var pendingVersion: String = ""
 
@@ -54,16 +71,21 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         BotState.ensureLoaded(applicationContext)
+        QueueStore.ensureLoaded(applicationContext)
+        engine = BotEngine(applicationContext)
+
         b = ActivityMainBinding.inflate(layoutInflater)
         setContentView(b.root)
 
+        setupQueueRecycler()
         loadConfigToUi()
         b.versionText.text = "Текущая версия: ${BuildConfig.VERSION_NAME}"
-        selectTab(isBasic = true)
+        selectTab(Tab.BASIC)
         refreshBatteryStatus()
 
-        b.tabBasic.setOnClickListener { selectTab(isBasic = true) }
-        b.tabAdvanced.setOnClickListener { selectTab(isBasic = false) }
+        b.tabBasic.setOnClickListener { selectTab(Tab.BASIC) }
+        b.tabQueue.setOnClickListener { selectTab(Tab.QUEUE) }
+        b.tabAdvanced.setOnClickListener { selectTab(Tab.ADVANCED) }
 
         b.pickFolderBtn.setOnClickListener { folderPicker.launch(null) }
         b.batteryBtn.setOnClickListener {
@@ -86,6 +108,26 @@ class MainActivity : AppCompatActivity() {
             BotState.resetStats(applicationContext)
             Toast.makeText(this, "Счётчики сброшены", Toast.LENGTH_SHORT).show()
         }
+        b.clearQueueBtn.setOnClickListener {
+            QueueStore.clearAll(applicationContext)
+            Toast.makeText(this, "Очередь очищена", Toast.LENGTH_SHORT).show()
+        }
+        b.downloadAllQueueBtn.setOnClickListener {
+            val pending = QueueStore.pendingAll().reversed()
+            if (pending.isEmpty()) {
+                Toast.makeText(this, "В очереди нет нескачанных треков", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            saveConfig()
+            val cfg = BotConfig.load(applicationContext)
+            Toast.makeText(this, "Начинаю загрузку (${pending.size})...", Toast.LENGTH_SHORT).show()
+            lifecycleScope.launch(Dispatchers.IO) {
+                pending.forEach { item ->
+                    engine.processQueueItem(cfg, item, sendToTelegram = cfg.botToken.isNotBlank())
+                }
+            }
+        }
+
         b.toggleBotBtn.setOnClickListener {
             saveConfig()
             if (BotState.running.value) {
@@ -96,6 +138,7 @@ class MainActivity : AppCompatActivity() {
             }
         }
         b.autoStartCheck.setOnCheckedChangeListener { _, _ -> saveConfig() }
+        b.queueModeCheck.setOnCheckedChangeListener { _, _ -> saveConfig() }
         b.openTgBotBtn.setOnClickListener {
             val uname = BotState.botUsername.value.trim().removePrefix("@")
             if (uname.isNotEmpty()) {
@@ -153,6 +196,18 @@ class MainActivity : AppCompatActivity() {
                 }
                 b.installUpdateBtn.isEnabled = true
                 b.checkUpdateBtn.isEnabled = true
+            }
+        }
+
+        // Observe QueueStore
+        lifecycleScope.launch {
+            QueueStore.items.collectLatest { list ->
+                queueAdapter.submitList(list)
+                val pendingCount = list.count { it.status == QueueStatus.QUEUED || it.status == QueueStatus.ERROR }
+                b.tabQueue.text = if (pendingCount > 0) "Очередь ($pendingCount)" else "Очередь"
+                b.downloadAllQueueBtn.text = if (pendingCount > 0) "Скачать все MP3 ($pendingCount)" else "Скачать все MP3"
+                b.queueEmptyText.visibility = if (list.isEmpty()) View.VISIBLE else View.GONE
+                b.queueRecycler.visibility = if (list.isEmpty()) View.GONE else View.VISIBLE
             }
         }
 
@@ -229,6 +284,117 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun setupQueueRecycler() {
+        queueAdapter = QueueAdapter(
+            scope = lifecycleScope,
+            onPreview = { item -> openPreviewDialog(item) },
+            onDownload = { item ->
+                saveConfig()
+                val cfg = BotConfig.load(applicationContext)
+                lifecycleScope.launch(Dispatchers.IO) {
+                    engine.processQueueItem(cfg, item, sendToTelegram = cfg.botToken.isNotBlank())
+                }
+            },
+            onRemove = { item -> QueueStore.remove(applicationContext, item.id) },
+        )
+        b.queueRecycler.layoutManager = LinearLayoutManager(this)
+        b.queueRecycler.adapter = queueAdapter
+    }
+
+    private fun openPreviewDialog(item: QueueItem) {
+        val dialog = Dialog(this)
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
+        dialog.window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+
+        val pad = (16 * resources.displayMetrics.density).toInt()
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundResource(R.drawable.bg_hero_card)
+            setPadding(pad, pad, pad, pad)
+        }
+
+        val titleView = TextView(this).apply {
+            text = "${item.artist} — ${item.title}"
+            setTextColor(ContextCompat.getColor(context, R.color.text_primary))
+            textSize = 15f
+            setTypeface(null, Typeface.BOLD)
+            maxLines = 2
+        }
+        val statusView = TextView(this).apply {
+            text = "Загружаю поток для предпросмотра..."
+            setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
+            textSize = 12f
+            setPadding(0, pad / 3, 0, pad / 2)
+        }
+        val videoView = VideoView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                (340 * resources.displayMetrics.density).toInt()
+            )
+            val mc = MediaController(this@MainActivity)
+            mc.setAnchorView(this)
+            setMediaController(mc)
+        }
+
+        val closeBtn = AppCompatButton(this).apply {
+            text = "Закрыть"
+            isAllCaps = false
+            setBackgroundResource(R.drawable.bg_btn_secondary)
+            setTextColor(ContextCompat.getColor(context, R.color.text_primary))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                (44 * resources.displayMetrics.density).toInt()
+            ).apply { topMargin = pad / 2 }
+            stateListAnimator = null
+            setOnClickListener {
+                videoView.stopPlayback()
+                dialog.dismiss()
+            }
+        }
+
+        root.addView(titleView)
+        root.addView(statusView)
+        root.addView(videoView)
+        root.addView(closeBtn)
+
+        dialog.setContentView(root)
+        dialog.window?.setLayout(
+            (resources.displayMetrics.widthPixels * 0.92).toInt(),
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        )
+        dialog.window?.setGravity(Gravity.CENTER)
+        dialog.setOnDismissListener { videoView.stopPlayback() }
+        dialog.show()
+
+        lifecycleScope.launch {
+            val streamUrl = withContext(Dispatchers.IO) {
+                runCatching {
+                    val fresh = if (item.videoUrl.isBlank() && item.audioUrl.isBlank()) {
+                        engine.refreshStreamUrls(item)
+                    } else if (System.currentTimeMillis() - item.addedAtMs > 20 * 60_000L) {
+                        engine.refreshStreamUrls(item)
+                    } else {
+                        item
+                    }
+                    fresh.videoUrl.ifBlank { fresh.audioUrl }
+                }.getOrDefault("")
+            }
+            if (streamUrl.isBlank()) {
+                statusView.text = "Не удалось получить ссылку на поток"
+                return@launch
+            }
+            videoView.setVideoURI(Uri.parse(streamUrl))
+            videoView.setOnPreparedListener {
+                statusView.text = "Потоковый предпросмотр (без сохранения на диск)"
+                videoView.start()
+            }
+            videoView.setOnErrorListener { _, _, _ ->
+                statusView.text = "Не удалось воспроизвести поток — попробуй нажать ↓ MP3"
+                true
+            }
+        }
+    }
+
     override fun onResume() {
         super.onResume()
         refreshBatteryStatus()
@@ -271,35 +437,29 @@ class MainActivity : AppCompatActivity() {
         val hours = totalSec / 3600L
         val mins = (totalSec % 3600L) / 60L
         val secs = totalSec % 60L
-        return if (hours > 0) {
-            "%dч %02dм".format(hours, mins)
-        } else {
-            "%02d:%02d".format(mins, secs)
-        }
+        return if (hours > 0) "%dч %02dм".format(hours, mins) else "%02d:%02d".format(mins, secs)
     }
 
-    private fun selectTab(isBasic: Boolean) {
-        b.screenBasic.visibility = if (isBasic) View.VISIBLE else View.GONE
-        b.screenAdvanced.visibility = if (isBasic) View.GONE else View.VISIBLE
-        b.statsGrid.visibility = if (isBasic) View.VISIBLE else View.GONE
+    private fun selectTab(tab: Tab) {
+        b.screenBasic.visibility = if (tab == Tab.BASIC) View.VISIBLE else View.GONE
+        b.statsGrid.visibility = if (tab == Tab.BASIC) View.VISIBLE else View.GONE
+        b.screenQueue.visibility = if (tab == Tab.QUEUE) View.VISIBLE else View.GONE
+        b.screenAdvanced.visibility = if (tab == Tab.ADVANCED) View.VISIBLE else View.GONE
 
-        if (isBasic) {
-            b.tabBasic.setBackgroundResource(R.drawable.bg_tab_active)
-            b.tabBasic.setTextColor(ContextCompat.getColor(this, R.color.text_primary))
-            b.tabBasic.setTypeface(null, Typeface.BOLD)
-
-            b.tabAdvanced.setBackgroundColor(Color.TRANSPARENT)
-            b.tabAdvanced.setTextColor(ContextCompat.getColor(this, R.color.text_secondary))
-            b.tabAdvanced.setTypeface(null, Typeface.NORMAL)
-        } else {
-            b.tabAdvanced.setBackgroundResource(R.drawable.bg_tab_active)
-            b.tabAdvanced.setTextColor(ContextCompat.getColor(this, R.color.text_primary))
-            b.tabAdvanced.setTypeface(null, Typeface.BOLD)
-
-            b.tabBasic.setBackgroundColor(Color.TRANSPARENT)
-            b.tabBasic.setTextColor(ContextCompat.getColor(this, R.color.text_secondary))
-            b.tabBasic.setTypeface(null, Typeface.NORMAL)
+        fun styleTab(btn: AppCompatButton, active: Boolean) {
+            if (active) {
+                btn.setBackgroundResource(R.drawable.bg_tab_active)
+                btn.setTextColor(ContextCompat.getColor(this, R.color.text_primary))
+                btn.setTypeface(null, Typeface.BOLD)
+            } else {
+                btn.setBackgroundColor(Color.TRANSPARENT)
+                btn.setTextColor(ContextCompat.getColor(this, R.color.text_secondary))
+                btn.setTypeface(null, Typeface.NORMAL)
+            }
         }
+        styleTab(b.tabBasic, tab == Tab.BASIC)
+        styleTab(b.tabQueue, tab == Tab.QUEUE)
+        styleTab(b.tabAdvanced, tab == Tab.ADVANCED)
     }
 
     private fun updateRunningUi(isOn: Boolean) {
@@ -329,6 +489,7 @@ class MainActivity : AppCompatActivity() {
         b.tokenInput.setText(cfg.botToken)
         b.saveDirText.text = cfg.saveTreeUri.ifBlank { "Папка не выбрана" }
         b.autoStartCheck.isChecked = cfg.autoStart
+        b.queueModeCheck.isChecked = cfg.queueMode
         b.recognizeCheck.isChecked = cfg.recognizeTracks
         b.auddTokenInput.setText(cfg.auddToken)
         b.accessListInput.setText(cfg.accessList)
@@ -353,6 +514,7 @@ class MainActivity : AppCompatActivity() {
                 botToken = b.tokenInput.text.toString(),
                 saveTreeUri = if (uriText == "Папка не выбрана") "" else uriText,
                 autoStart = b.autoStartCheck.isChecked,
+                queueMode = b.queueModeCheck.isChecked,
                 accessMode = mode,
                 accessList = b.accessListInput.text.toString(),
                 recognizeTracks = b.recognizeCheck.isChecked,

@@ -8,10 +8,11 @@ data class BotConfig(
     val botToken: String = "",
     val saveTreeUri: String = "",
     val autoStart: Boolean = false,
+    val queueMode: Boolean = true,
     val accessMode: AccessMode = AccessMode.ALL,
     val accessList: String = "",
     val recognizeTracks: Boolean = true,
-    val auddToken: String = "",
+    val auddToken: String = DEFAULT_AUDD_TOKEN,
     val replyStatus: Boolean = true,
     val updateRepo: String = "",
 ) {
@@ -35,6 +36,8 @@ data class BotConfig(
 
     companion object {
         private const val PREFS = "tiktok_mp3_bot_prefs"
+        // DevSecOps note: for public repos, move this into GitHub Actions Secrets -> BuildConfig
+        const val DEFAULT_AUDD_TOKEN = "04dffa0944b137cd6a224b94947a1d20"
 
         fun load(ctx: Context): BotConfig {
             val sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -45,10 +48,11 @@ data class BotConfig(
                 botToken = sp.getString("botToken", "") ?: "",
                 saveTreeUri = sp.getString("saveTreeUri", "") ?: "",
                 autoStart = sp.getBoolean("autoStart", false),
+                queueMode = sp.getBoolean("queueMode", true),
                 accessMode = mode,
                 accessList = sp.getString("accessList", "") ?: "",
                 recognizeTracks = sp.getBoolean("recognizeTracks", true),
-                auddToken = sp.getString("auddToken", "") ?: "",
+                auddToken = sp.getString("auddToken", "")?.ifBlank { DEFAULT_AUDD_TOKEN } ?: DEFAULT_AUDD_TOKEN,
                 replyStatus = sp.getBoolean("replyStatus", true),
                 updateRepo = sp.getString("updateRepo", "") ?: "",
             )
@@ -59,10 +63,11 @@ data class BotConfig(
                 .putString("botToken", cfg.botToken.trim())
                 .putString("saveTreeUri", cfg.saveTreeUri)
                 .putBoolean("autoStart", cfg.autoStart)
+                .putBoolean("queueMode", cfg.queueMode)
                 .putString("accessMode", cfg.accessMode.name)
                 .putString("accessList", cfg.accessList.trim())
                 .putBoolean("recognizeTracks", cfg.recognizeTracks)
-                .putString("auddToken", cfg.auddToken.trim())
+                .putString("auddToken", cfg.auddToken.trim().ifBlank { DEFAULT_AUDD_TOKEN })
                 .putBoolean("replyStatus", cfg.replyStatus)
                 .putString("updateRepo", cfg.updateRepo.trim())
                 .apply()

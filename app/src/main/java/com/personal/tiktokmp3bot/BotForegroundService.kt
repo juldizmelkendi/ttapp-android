@@ -46,6 +46,7 @@ class BotForegroundService : Service() {
     override fun onCreate() {
         super.onCreate()
         BotState.ensureLoaded(applicationContext)
+        QueueStore.ensureLoaded(applicationContext)
         notificationManager = getSystemService(NotificationManager::class.java)
         engine = BotEngine(applicationContext)
         createChannel()
@@ -111,7 +112,11 @@ class BotForegroundService : Service() {
             val updateId = nextMsg.optLong("_update_id", -1L)
             val liveCfg = BotConfig.load(applicationContext)
             try {
-                engine.processMessage(liveCfg, nextMsg)
+                if (nextMsg.has("_callback_query")) {
+                    engine.processCallback(liveCfg, nextMsg.getJSONObject("_callback_query"))
+                } else {
+                    engine.processMessage(liveCfg, nextMsg)
+                }
             } catch (t: Throwable) {
                 BotState.log("Сбой воркера ($userKey): ${t.message}")
             } finally {
@@ -178,7 +183,7 @@ class BotForegroundService : Service() {
                     val body = JSONObject()
                         .put("offset", fetchOffset)
                         .put("timeout", 20)
-                        .put("allowed_updates", JSONArray().put("message"))
+                        .put("allowed_updates", JSONArray().put("message").put("callback_query"))
                     val res = engine.tgPost(liveCfg.botToken, "getUpdates", body)
                     val arr = res.optJSONArray("result") ?: JSONArray()
                     for (i in 0 until arr.length()) {
@@ -188,11 +193,18 @@ class BotForegroundService : Service() {
                             fetchOffset = updId + 1
                         }
                         val msg = upd.optJSONObject("message")
+                        val cb = upd.optJSONObject("callback_query")
                         if (msg != null) {
                             val fromId = msg.optJSONObject("from")?.optLong("id")?.toString()
                             val chatId = msg.optJSONObject("chat")?.optLong("id")?.toString() ?: "unknown"
                             val userKey = if (!fromId.isNullOrBlank()) fromId else chatId
                             enqueueForUser(userKey, msg, updId)
+                        } else if (cb != null) {
+                            val fromId = cb.optJSONObject("from")?.optLong("id")?.toString()
+                            val chatId = cb.optJSONObject("message")?.optJSONObject("chat")?.optLong("id")?.toString() ?: "unknown"
+                            val userKey = if (!fromId.isNullOrBlank()) fromId else chatId
+                            val wrapper = JSONObject().put("_callback_query", cb)
+                            enqueueForUser(userKey, wrapper, updId)
                         }
                     }
                 }.onFailure {

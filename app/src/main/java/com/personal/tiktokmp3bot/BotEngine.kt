@@ -16,18 +16,38 @@ import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 
+data class TrackRecognition(
+    val source: String,
+    val title: String,
+    val artist: String,
+    val album: String = "",
+    val shazamUrl: String = "",
+    val appleUrl: String = "",
+    val spotifyUrl: String = "",
+    val coverUrl: String = "",
+)
+
 class BotEngine(private val ctx: Context) {
     private val client = OkHttpClient.Builder()
         .connectTimeout(20, TimeUnit.SECONDS)
-        .readTimeout(45, TimeUnit.SECONDS)
+        .readTimeout(60, TimeUnit.SECONDS)
         .build()
 
     private val jsonType = "application/json; charset=utf-8".toMediaType()
+    private val audioMime = "audio/mpeg".toMediaType()
+    private val imageMime = "image/jpeg".toMediaType()
     private val tiktokRegex = Regex("https?://(?:www\\.|vm\\.|vt\\.|m\\.)?tiktok\\.com/[^\\s<>\\\"']+", RegexOption.IGNORE_CASE)
 
     // tikwm.com free API strictly limits requests to ~1 req/sec
     private val tikwmLock = Any()
     private var lastTikwmCallMs = 0L
+
+    // AudD circuit breaker (1 hour cooldown on quota/auth errors)
+    @Volatile
+    private var auddCooldownUntilMs = 0L
+
+    // One summary message ID per chat so queue updates edit in place (zero chat spam)
+    private val summaryPrefs by lazy { ctx.getSharedPreferences("tiktok_mp3_summary_ids", Context.MODE_PRIVATE) }
 
     fun makeJobId(): String = UUID.randomUUID().toString().replace("-", "").take(4).uppercase(Locale.US)
 
@@ -62,6 +82,66 @@ class BotEngine(private val ctx: Context) {
         }
     }
 
+    private fun tgSendAudioBytes(
+        token: String,
+        chatId: String,
+        audioBytes: ByteArray,
+        fileName: String,
+        title: String,
+        performer: String,
+        caption: String,
+        replyToMsgId: Long,
+        replyMarkup: JSONObject?,
+        thumbBytes: ByteArray?,
+    ) {
+        val mp = MultipartBody.Builder().setType(MultipartBody.FORM)
+            .addFormDataPart("chat_id", chatId)
+            .addFormDataPart("title", title.take(64))
+            .addFormDataPart("performer", performer.take(64))
+            .addFormDataPart("caption", caption.take(1024))
+            .addFormDataPart("audio", fileName, audioBytes.toRequestBody(audioMime))
+        if (replyToMsgId > 0L) {
+            mp.addFormDataPart("reply_to_message_id", replyToMsgId.toString())
+        }
+        if (replyMarkup != null) {
+            mp.addFormDataPart("reply_markup", replyMarkup.toString())
+        }
+        if (thumbBytes != null && thumbBytes.isNotEmpty() && thumbBytes.size <= 200 * 1024) {
+            mp.addFormDataPart("thumbnail", "cover.jpg", thumbBytes.toRequestBody(imageMime))
+        }
+        val req = Request.Builder()
+            .url("https://api.telegram.org/bot$token/sendAudio")
+            .post(mp.build())
+            .build()
+        client.newCall(req).execute().use { resp ->
+            val json = JSONObject(resp.body?.string() ?: "{}")
+            if (!json.optBoolean("ok", false)) {
+                throw RuntimeException(json.optString("description", "Telegram sendAudio error"))
+            }
+        }
+    }
+
+    private fun downloadBytes(url: String, maxBytes: Long = 49L * 1024L * 1024L): ByteArray {
+        val req = Request.Builder()
+            .url(url)
+            .header("User-Agent", "Mozilla/5.0")
+            .get()
+            .build()
+        client.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                throw RuntimeException("HTTP ${resp.code} при скачивании файла")
+            }
+            val len = resp.body?.contentLength() ?: -1L
+            if (len > maxBytes) {
+                throw RuntimeException("too big: $len bytes")
+            }
+            val bytes = resp.body?.bytes() ?: ByteArray(0)
+            if (bytes.isEmpty()) throw RuntimeException("Пустой файл")
+            if (bytes.size > maxBytes) throw RuntimeException("too big: ${bytes.size} bytes")
+            return bytes
+        }
+    }
+
     private fun isRateLimitMsg(msg: String): Boolean {
         val low = msg.lowercase(Locale.US)
         return listOf("limit", "1 request", "429", "too many", "rate", "busy").any { low.contains(it) }
@@ -72,13 +152,10 @@ class BotEngine(private val ctx: Context) {
         var lastErr: Throwable? = null
 
         for (attempt in 1..3) {
-            // Enforce >= 1.5s spacing between tikwm.com calls
             synchronized(tikwmLock) {
                 val now = System.currentTimeMillis()
                 val waitMs = 1500L - (now - lastTikwmCallMs)
-                if (waitMs > 0) {
-                    Thread.sleep(waitMs)
-                }
+                if (waitMs > 0) Thread.sleep(waitMs)
                 lastTikwmCallMs = System.currentTimeMillis()
             }
 
@@ -90,9 +167,7 @@ class BotEngine(private val ctx: Context) {
                     .build()
                 client.newCall(req).execute().use { resp ->
                     val rawBody = resp.body?.string() ?: "{}"
-                    if (resp.code == 429) {
-                        throw RuntimeException("HTTP 429 rate limit")
-                    }
+                    if (resp.code == 429) throw RuntimeException("HTTP 429 rate limit")
                     val root = JSONObject(rawBody)
                     if (root.optInt("code", -1) != 0) {
                         throw RuntimeException(root.optString("msg", "TikTok API error"))
@@ -114,34 +189,147 @@ class BotEngine(private val ctx: Context) {
         throw lastErr ?: RuntimeException("TikTok API error")
     }
 
-    fun recognizeWithAudd(audioUrl: String, apiToken: String): JSONObject? {
-        val bodyBuilder = MultipartBody.Builder().setType(MultipartBody.FORM)
-            .addFormDataPart("url", audioUrl)
-            .addFormDataPart("return", "apple_music,spotify")
-        if (apiToken.isNotBlank()) {
-            bodyBuilder.addFormDataPart("api_token", apiToken)
+    private fun recognizeWithAudd(
+        audioBytes: ByteArray,
+        fileName: String,
+        apiToken: String,
+        jobId: String,
+    ): TrackRecognition? {
+        val now = System.currentTimeMillis()
+        if (now < auddCooldownUntilMs) {
+            val minsLeft = ((auddCooldownUntilMs - now) / 60000L).coerceAtLeast(1L)
+            BotState.log("[#$jobId] AudD на паузе (ещё ~${minsLeft} мин из-за лимита/ключа)")
+            return null
         }
+
+        val sampleBytes = if (audioBytes.size > 1_200_000) audioBytes.copyOfRange(0, 1_200_000) else audioBytes
+
+        val mp = MultipartBody.Builder().setType(MultipartBody.FORM)
+            .addFormDataPart("return", "apple_music,spotify")
+            .addFormDataPart("file", fileName, sampleBytes.toRequestBody(audioMime))
+        if (apiToken.isNotBlank()) {
+            mp.addFormDataPart("api_token", apiToken.trim())
+        }
+
         val req = Request.Builder()
             .url("https://api.audd.io/")
-            .post(bodyBuilder.build())
+            .post(mp.build())
             .build()
+
         client.newCall(req).execute().use { resp ->
-            val root = JSONObject(resp.body?.string() ?: "{}")
-            if (root.optString("status") != "success") return null
-            return root.optJSONObject("result")
+            val raw = resp.body?.string() ?: "{}"
+            val root = JSONObject(raw)
+            if (root.optString("status") != "success") {
+                val errMsg = root.optJSONObject("error")?.optString("error_message")
+                    ?: "HTTP ${resp.code}: $raw".take(160)
+                val low = errMsg.lowercase(Locale.US)
+                if (listOf("limit", "quota", "daily", "invalid", "token", "authorized", "901", "900").any { low.contains(it) }) {
+                    auddCooldownUntilMs = System.currentTimeMillis() + 3600_000L
+                    BotState.log("[#$jobId] AudD поставлен на паузу на 1 час (лимит/ключ): $errMsg")
+                } else {
+                    BotState.log("[#$jobId] AudD ошибка: $errMsg")
+                }
+                return null
+            }
+
+            val res = root.optJSONObject("result")
+            if (res == null || res.optString("title").isBlank()) {
+                BotState.log("[#$jobId] AudD: трек не распознан (нет совпадений)")
+                return null
+            }
+
+            val apple = res.optJSONObject("apple_music")
+            val spotify = res.optJSONObject("spotify")
+            val spExt = spotify?.optJSONObject("external_urls")
+            val coverUrl = spotify?.optJSONObject("album")
+                ?.optJSONArray("images")
+                ?.optJSONObject(0)
+                ?.optString("url")
+                ?.ifBlank { null }
+                ?: apple?.optJSONObject("artwork")?.optString("url")
+                    ?.replace("{w}", "300")?.replace("{h}", "300")
+                ?: ""
+
+            return TrackRecognition(
+                source = "AudD",
+                title = res.optString("title").trim(),
+                artist = res.optString("artist").trim(),
+                album = res.optString("album").trim(),
+                appleUrl = apple?.optString("url") ?: "",
+                spotifyUrl = spExt?.optString("spotify") ?: "",
+                coverUrl = coverUrl,
+            )
         }
     }
 
-    fun buildButtons(artist: String, title: String, appleUrl: String, spotifyUrl: String): JSONObject {
-        val full = "$artist $title".trim()
+    private fun buildButtons(info: TrackRecognition): JSONObject {
+        val full = "${info.artist} ${info.title}".trim()
         val enc = URLEncoder.encode(full, "UTF-8")
         val row1 = JSONArray()
-            .put(JSONObject().put("text", "🎧 Shazam").put("url", "https://www.shazam.com/search/$enc"))
-            .put(JSONObject().put("text", "🍎 Apple Music").put("url", appleUrl.ifBlank { "https://music.apple.com/search?term=$enc" }))
+            .put(JSONObject().put("text", "🎧 Shazam").put("url", info.shazamUrl.ifBlank { "https://www.shazam.com/search/$enc" }))
+            .put(JSONObject().put("text", "🍎 Apple Music").put("url", info.appleUrl.ifBlank { "https://music.apple.com/search?term=$enc" }))
         val row2 = JSONArray()
-            .put(JSONObject().put("text", "🟢 Spotify").put("url", spotifyUrl.ifBlank { "https://open.spotify.com/search/$enc" }))
+            .put(JSONObject().put("text", "🟢 Spotify").put("url", info.spotifyUrl.ifBlank { "https://open.spotify.com/search/$enc" }))
             .put(JSONObject().put("text", "▶️ YouTube Music").put("url", "https://music.youtube.com/search?q=$enc"))
         return JSONObject().put("inline_keyboard", JSONArray().put(row1).put(row2))
+    }
+
+    private fun buildQueueKeyboard(count: Int): JSONObject {
+        val row1 = JSONArray()
+            .put(JSONObject().put("text", "▶️ Скачать все MP3 ($count)").put("callback_data", "q:all"))
+        val row2 = JSONArray()
+            .put(JSONObject().put("text", "🎵 Только последний").put("callback_data", "q:last"))
+            .put(JSONObject().put("text", "🗑 Очистить").put("callback_data", "q:clear"))
+        return JSONObject().put("inline_keyboard", JSONArray().put(row1).put(row2))
+    }
+
+    private fun sendOrUpdateQueueSummary(cfg: BotConfig, chatId: String, replyToMsgId: Long) {
+        val pending = QueueStore.pendingForChat(chatId)
+        if (pending.isEmpty()) return
+        val latest = pending.first()
+        val dur = if (latest.durationSec > 0) " (${latest.durationSec / 60}:%02d)".format(latest.durationSec % 60) else ""
+        val text = "📥 В очереди: ${pending.size}\nПоследний: ${latest.artist} — ${latest.title}$dur\n\nНажми кнопку ниже или открой вкладку «Очередь» в приложении:"
+        val kb = buildQueueKeyboard(pending.size)
+
+        val oldId = summaryPrefs.getLong(chatId, 0L)
+        if (oldId > 0L) {
+            val edited = runCatching {
+                tgPost(
+                    cfg.botToken,
+                    "editMessageText",
+                    JSONObject()
+                        .put("chat_id", chatId)
+                        .put("message_id", oldId)
+                        .put("text", text)
+                        .put("reply_markup", kb)
+                )
+            }.isSuccess
+            if (edited) return
+        }
+
+        runCatching {
+            val res = tgPost(
+                cfg.botToken,
+                "sendMessage",
+                JSONObject()
+                    .put("chat_id", chatId)
+                    .put("text", text)
+                    .put("reply_to_message_id", replyToMsgId)
+                    .put("reply_markup", kb)
+            )
+            val newId = res.getJSONObject("result").optLong("message_id")
+            if (newId > 0L) summaryPrefs.edit().putLong(chatId, newId).apply()
+        }
+    }
+
+    private fun safeFileName(artist: String, title: String): String {
+        val clean = "$artist - $title"
+            .replace(Regex("[<>:\"/\\\\|?*\\r\\n]"), "_")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+            .take(80)
+            .ifBlank { "tiktok_audio" }
+        return "$clean.mp3"
     }
 
     fun saveCopyToFolder(treeUriStr: String, fileName: String, audioBytes: ByteArray, jobId: String) {
@@ -149,19 +337,246 @@ class BotEngine(private val ctx: Context) {
         runCatching {
             val treeUri = Uri.parse(treeUriStr)
             val dir = DocumentFile.fromTreeUri(ctx, treeUri) ?: return
-            val safe = fileName.replace(Regex("[<>:\"/\\\\|?*]"), "_").take(80) + ".mp3"
             val hash = MessageDigest.getInstance("SHA-256").digest(audioBytes).joinToString("") { "%02x".format(it) }
             val prefs = ctx.getSharedPreferences("tiktok_mp3_saved_hashes", Context.MODE_PRIVATE)
             if (prefs.contains(hash)) {
                 BotState.log("[#$jobId] Копия уже сохранена ранее (пропуск дубля)")
                 return
             }
-            val file = dir.createFile("audio/mpeg", safe) ?: return
+            val file = dir.createFile("audio/mpeg", fileName) ?: return
             ctx.contentResolver.openOutputStream(file.uri)?.use { it.write(audioBytes) }
-            prefs.edit().putString(hash, safe).apply()
-            BotState.log("[#$jobId] Сохранено в папку: $safe")
+            prefs.edit().putString(hash, fileName).apply()
+            BotState.log("[#$jobId] Сохранено в папку: $fileName")
         }.onFailure {
             BotState.log("[#$jobId] Ошибка сохранения копии: ${it.message}")
+        }
+    }
+
+    fun scanToQueue(url: String, chatId: String, userId: String, msgId: Long): QueueItem {
+        val jobId = makeJobId()
+        BotState.setActivity("Сканирую превью (#$jobId)...")
+        val data = fetchTikTokAudio(url, jobId)
+        val musicInfo = data.optJSONObject("music_info")
+        val audioUrl = data.optString("music").ifBlank { musicInfo?.optString("play") ?: "" }
+        val videoUrl = data.optString("play").ifBlank { data.optString("wmplay", "") }
+        val coverUrl = musicInfo?.optString("cover")?.ifBlank { null }
+            ?: data.optString("cover", "")
+        val title = musicInfo?.optString("title")?.ifBlank { null }
+            ?: data.optString("title", "TikTok Audio")
+        val artist = musicInfo?.optString("author")?.ifBlank { null }
+            ?: data.optJSONObject("author")?.optString("nickname")?.ifBlank { null }
+            ?: "TikTok"
+        val duration = data.optInt("duration", musicInfo?.optInt("duration", 0) ?: 0)
+
+        val item = QueueItem(
+            id = UUID.randomUUID().toString(),
+            jobId = jobId,
+            chatId = chatId,
+            userId = userId,
+            messageId = msgId,
+            tiktokUrl = url,
+            title = title.trim(),
+            artist = artist.trim(),
+            durationSec = duration,
+            coverUrl = coverUrl,
+            audioUrl = audioUrl,
+            videoUrl = videoUrl,
+            status = QueueStatus.QUEUED,
+        )
+        QueueStore.add(ctx, item)
+        BotState.log("[#$jobId] Добавлено в очередь: ${item.artist} — ${item.title}")
+        return item
+    }
+
+    fun refreshStreamUrls(item: QueueItem): QueueItem {
+        val data = fetchTikTokAudio(item.tiktokUrl, item.jobId)
+        val musicInfo = data.optJSONObject("music_info")
+        val audioUrl = data.optString("music").ifBlank { musicInfo?.optString("play") ?: item.audioUrl }
+        val videoUrl = data.optString("play").ifBlank { item.videoUrl }
+        val coverUrl = musicInfo?.optString("cover")?.ifBlank { null }
+            ?: data.optString("cover", item.coverUrl)
+        val updated = item.copy(audioUrl = audioUrl, videoUrl = videoUrl, coverUrl = coverUrl)
+        QueueStore.update(ctx, item.id) { updated }
+        return updated
+    }
+
+    fun processQueueItem(cfg: BotConfig, item: QueueItem, sendToTelegram: Boolean = true) {
+        val jobId = item.jobId
+        QueueStore.update(ctx, item.id) { it.copy(status = QueueStatus.WORKING, errorNote = "") }
+        BotState.setActivity("Скачиваю звук (#$jobId)...")
+
+        try {
+            // Re-fetch fresh CDN link if empty or older than 20 minutes
+            val fresh = if (item.audioUrl.isBlank() || System.currentTimeMillis() - item.addedAtMs > 20 * 60_000L) {
+                refreshStreamUrls(item)
+            } else {
+                item
+            }
+            if (fresh.audioUrl.isBlank()) throw RuntimeException("no audio url")
+
+            var title = fresh.title.ifBlank { "TikTok Audio" }
+            var artist = fresh.artist.ifBlank { "TikTok" }
+            var album = fresh.album
+            var coverUrl = fresh.coverUrl
+            var markup: JSONObject? = null
+
+            val audioBytes = downloadBytes(fresh.audioUrl)
+            var fileName = safeFileName(artist, title)
+
+            if (cfg.recognizeTracks) {
+                BotState.setActivity("Определяю трек (#$jobId)...")
+                val rec = runCatching {
+                    recognizeWithAudd(audioBytes, fileName, cfg.auddToken, jobId)
+                }.onFailure { e ->
+                    BotState.log("[#$jobId] Ошибка распознавания: ${e.message}")
+                }.getOrNull()
+
+                if (rec != null && rec.title.isNotBlank()) {
+                    title = rec.title
+                    artist = rec.artist.ifBlank { artist }
+                    album = rec.album
+                    if (rec.coverUrl.isNotBlank()) coverUrl = rec.coverUrl
+                    fileName = safeFileName(artist, title)
+                    markup = buildButtons(rec)
+                    BotState.recordRecognized(ctx)
+                    BotState.log("[#$jobId] Распознано (${rec.source}): $artist — $title")
+                }
+            }
+
+            if (cfg.saveTreeUri.isNotBlank()) {
+                saveCopyToFolder(cfg.saveTreeUri, fileName, audioBytes, jobId)
+            }
+
+            if (sendToTelegram && cfg.botToken.isNotBlank() && fresh.chatId.isNotBlank()) {
+                val thumbBytes = if (coverUrl.isNotBlank()) {
+                    runCatching { downloadBytes(coverUrl, maxBytes = 200L * 1024L) }.getOrNull()
+                } else null
+
+                val caption = buildString {
+                    append("🎵 ").append(artist).append(" — ").append(title)
+                    if (album.isNotBlank()) append("\n💿 Альбом: ").append(album)
+                    append("\n🔗 ").append(fresh.tiktokUrl)
+                    if (markup != null) append("\n\nПолная версия на площадках 👇")
+                }
+
+                BotState.setActivity("Отправляю MP3 (#$jobId)...")
+                tgSendAudioBytes(
+                    token = cfg.botToken,
+                    chatId = fresh.chatId,
+                    audioBytes = audioBytes,
+                    fileName = fileName,
+                    title = title,
+                    performer = artist,
+                    caption = caption,
+                    replyToMsgId = fresh.messageId,
+                    replyMarkup = markup,
+                    thumbBytes = thumbBytes,
+                )
+                BotState.recordSent(ctx)
+                BotState.log("[#$jobId] Отправлено MP3: $fileName")
+            }
+
+            QueueStore.update(ctx, item.id) {
+                it.copy(
+                    title = title,
+                    artist = artist,
+                    album = album,
+                    coverUrl = coverUrl,
+                    status = QueueStatus.DONE,
+                    errorNote = "",
+                )
+            }
+        } catch (err: Throwable) {
+            BotState.recordError(ctx)
+            val human = humanizeError(err)
+            BotState.log("[#$jobId] Тех. ошибка: ${err.message}")
+            QueueStore.update(ctx, item.id) {
+                it.copy(status = QueueStatus.ERROR, errorNote = human)
+            }
+            if (sendToTelegram && cfg.botToken.isNotBlank() && item.chatId.isNotBlank()) {
+                runCatching {
+                    tgPost(
+                        cfg.botToken,
+                        "sendMessage",
+                        JSONObject()
+                            .put("chat_id", item.chatId)
+                            .put("text", "😔 Не получилось достать музыку.\n$human\n\n🔗 ${item.tiktokUrl}\nКод обращения: #$jobId")
+                            .put("reply_to_message_id", item.messageId)
+                    )
+                }
+            }
+        } finally {
+            if (BotState.running.value) {
+                BotState.setActivity("Онлайн • жду ссылки TikTok")
+            }
+        }
+    }
+
+    fun processCallback(cfg: BotConfig, cb: JSONObject) {
+        val cbId = cb.optString("id")
+        val data = cb.optString("data")
+        val from = cb.optJSONObject("from")
+        val msg = cb.optJSONObject("message") ?: return
+        val chat = msg.optJSONObject("chat") ?: return
+        val chatId = chat.optLong("id").toString()
+        val userId = from?.optLong("id")?.toString() ?: chatId
+        val username = from?.optString("username")?.ifBlank { chat.optString("username", "") } ?: ""
+
+        if (!cfg.isAllowed(chatId, userId, username)) {
+            runCatching {
+                tgPost(cfg.botToken, "answerCallbackQuery", JSONObject().put("callback_query_id", cbId))
+            }
+            return
+        }
+
+        when (data) {
+            "q:all" -> {
+                val pending = QueueStore.pendingForChat(chatId).reversed()
+                runCatching {
+                    tgPost(
+                        cfg.botToken,
+                        "answerCallbackQuery",
+                        JSONObject()
+                            .put("callback_query_id", cbId)
+                            .put("text", if (pending.isEmpty()) "Очередь пуста" else "Начинаю загрузку (${pending.size})...")
+                    )
+                }
+                pending.forEach { processQueueItem(cfg, it, sendToTelegram = true) }
+            }
+            "q:last" -> {
+                val latest = QueueStore.pendingForChat(chatId).firstOrNull()
+                runCatching {
+                    tgPost(
+                        cfg.botToken,
+                        "answerCallbackQuery",
+                        JSONObject()
+                            .put("callback_query_id", cbId)
+                            .put("text", if (latest == null) "Очередь пуста" else "Загружаю последний трек...")
+                    )
+                }
+                if (latest != null) processQueueItem(cfg, latest, sendToTelegram = true)
+            }
+            "q:clear" -> {
+                val removed = QueueStore.clearPendingForChat(ctx, chatId)
+                runCatching {
+                    tgPost(
+                        cfg.botToken,
+                        "answerCallbackQuery",
+                        JSONObject()
+                            .put("callback_query_id", cbId)
+                            .put("text", "Очередь очищена ($removed)")
+                    )
+                    tgPost(
+                        cfg.botToken,
+                        "editMessageText",
+                        JSONObject()
+                            .put("chat_id", chatId)
+                            .put("message_id", msg.optLong("message_id"))
+                            .put("text", "🗑 Очередь очищена. Пришли новые ссылки TikTok!")
+                    )
+                }
+                summaryPrefs.edit().remove(chatId).apply()
+            }
         }
     }
 
@@ -187,117 +602,36 @@ class BotEngine(private val ctx: Context) {
             tgPost(
                 cfg.botToken,
                 "sendMessage",
-                JSONObject().put("chat_id", chatId).put("text", "Привет! Пришли ссылку на TikTok — вытащу звук и подскажу название трека 🎵")
+                JSONObject()
+                    .put("chat_id", chatId)
+                    .put("text", "Привет! Присылай ссылки на TikTok — я сложу их в очередь с превью, и ты сможешь скачать нужные MP3 кнопкой ниже или прямо в приложении 🎵")
             )
             return
         }
 
         val match = tiktokRegex.find(text) ?: return
         val url = match.value
-        val jobId = makeJobId()
-        BotState.setActivity("Скачиваю звук (#$jobId)...")
-        BotState.log("[#$jobId] Обработка ссылки: $url")
 
-        var statusMsgId: Long? = null
-        if (cfg.replyStatus) {
+        try {
+            val item = scanToQueue(url, chatId, userId, msgId)
+            if (cfg.queueMode) {
+                sendOrUpdateQueueSummary(cfg, chatId, msgId)
+            } else {
+                processQueueItem(cfg, item, sendToTelegram = true)
+            }
+        } catch (err: Throwable) {
+            BotState.recordError(ctx)
+            val jobId = makeJobId()
+            BotState.log("[#$jobId] Ошибка сканирования: ${err.message}")
             runCatching {
-                val res = tgPost(
+                tgPost(
                     cfg.botToken,
                     "sendMessage",
                     JSONObject()
                         .put("chat_id", chatId)
-                        .put("text", "⏳ Скачиваю звук из ролика...")
+                        .put("text", "😔 Не получилось прочитать ролик.\n${humanizeError(err)}\n\n🔗 $url\nКод обращения: #$jobId")
                         .put("reply_to_message_id", msgId)
                 )
-                statusMsgId = res.getJSONObject("result").optLong("message_id")
-            }
-        }
-
-        try {
-            val data = fetchTikTokAudio(url, jobId)
-            val musicInfo = data.optJSONObject("music_info")
-            val audioUrl = data.optString("music").ifBlank { musicInfo?.optString("play") ?: "" }
-            if (audioUrl.isBlank()) throw RuntimeException("no audio url")
-
-            var title = musicInfo?.optString("title")?.ifBlank { null } ?: data.optString("title", "TikTok Audio")
-            var artist = musicInfo?.optString("author")?.ifBlank { null } ?: "TikTok"
-            var markup: JSONObject? = null
-
-            if (cfg.recognizeTracks) {
-                BotState.setActivity("Определяю трек (#$jobId)...")
-                statusMsgId?.let { sid ->
-                    runCatching {
-                        tgPost(cfg.botToken, "editMessageText", JSONObject()
-                            .put("chat_id", chatId)
-                            .put("message_id", sid)
-                            .put("text", "🎧 Определяю название трека..."))
-                    }
-                }
-                val rec = runCatching { recognizeWithAudd(audioUrl, cfg.auddToken) }.getOrNull()
-                if (rec != null && rec.optString("title").isNotBlank()) {
-                    title = rec.optString("title")
-                    artist = rec.optString("artist", artist)
-                    val apple = rec.optJSONObject("apple_music")?.optString("url") ?: ""
-                    val spotify = rec.optJSONObject("spotify")?.optJSONObject("external_urls")?.optString("spotify") ?: ""
-                    markup = buildButtons(artist, title, apple, spotify)
-                    BotState.recordRecognized(ctx)
-                    BotState.log("[#$jobId] Распознано: $artist — $title")
-                }
-            }
-
-            if (cfg.saveTreeUri.isNotBlank()) {
-                runCatching {
-                    val dlReq = Request.Builder().url(audioUrl).get().build()
-                    client.newCall(dlReq).execute().use { r ->
-                        val bytes = r.body?.bytes()
-                        if (bytes != null && bytes.isNotEmpty()) {
-                            saveCopyToFolder(cfg.saveTreeUri, "$artist - $title", bytes, jobId)
-                        }
-                    }
-                }
-            }
-
-            val caption = buildString {
-                append("🎵 ").append(artist).append(" — ").append(title).append("\n")
-                append("🔗 ").append(url)
-                if (markup != null) append("\n\nПолная версия на площадках 👇")
-            }
-
-            val payload = JSONObject()
-                .put("chat_id", chatId)
-                .put("audio", audioUrl)
-                .put("title", title.take(64))
-                .put("performer", artist.take(64))
-                .put("caption", caption.take(1024))
-                .put("reply_to_message_id", msgId)
-            if (markup != null) payload.put("reply_markup", markup)
-
-            BotState.setActivity("Отправляю MP3 (#$jobId)...")
-            tgPost(cfg.botToken, "sendAudio", payload)
-            BotState.recordSent(ctx)
-            BotState.log("[#$jobId] Отправлено MP3: $title")
-
-            statusMsgId?.let { sid ->
-                runCatching {
-                    tgPost(cfg.botToken, "deleteMessage", JSONObject().put("chat_id", chatId).put("message_id", sid))
-                }
-            }
-        } catch (err: Throwable) {
-            BotState.recordError(ctx)
-            BotState.log("[#$jobId] Тех. ошибка: ${err.message}")
-            val userMsg = "😔 Не получилось достать музыку.\n${humanizeError(err)}\n\n🔗 $url\nКод обращения: #$jobId"
-            runCatching {
-                if (statusMsgId != null) {
-                    tgPost(cfg.botToken, "editMessageText", JSONObject()
-                        .put("chat_id", chatId)
-                        .put("message_id", statusMsgId)
-                        .put("text", userMsg))
-                } else {
-                    tgPost(cfg.botToken, "sendMessage", JSONObject()
-                        .put("chat_id", chatId)
-                        .put("text", userMsg)
-                        .put("reply_to_message_id", msgId))
-                }
             }
         } finally {
             if (BotState.running.value) {
