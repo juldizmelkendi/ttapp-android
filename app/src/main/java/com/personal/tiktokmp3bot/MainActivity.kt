@@ -18,6 +18,8 @@ import android.view.ViewGroup
 import android.view.Window
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.text.InputType
+import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.MediaController
@@ -46,6 +48,7 @@ class MainActivity : AppCompatActivity() {
     private var pendingApkUrl: String = ""
     private var pendingVersion: String = ""
     private var logFilterErrorsOnly: Boolean = false
+    private var isBatchDownloading: Boolean = false
 
     private val folderPicker = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri: Uri? ->
         if (uri != null) {
@@ -92,6 +95,32 @@ class MainActivity : AppCompatActivity() {
         b.tabAdvanced.setOnClickListener { selectTab(Tab.ADVANCED) }
 
         b.pickFolderBtn.setOnClickListener { folderPicker.launch(null) }
+        b.openFolderBtn.setOnClickListener {
+            val uriStr = BotConfig.load(applicationContext).saveTreeUri
+            if (uriStr.isBlank()) {
+                Toast.makeText(this, "Сначала выбери папку", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            runCatching {
+                val i = Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(Uri.parse(uriStr), "vnd.android.document/directory")
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                startActivity(i)
+            }.onFailure {
+                Toast.makeText(this, "Не удалось открыть папку", Toast.LENGTH_SHORT).show()
+            }
+        }
+        b.copyBotLinkBtn.setOnClickListener {
+            val uname = BotState.botUsername.value.trim().removePrefix("@")
+            if (uname.isNotEmpty()) {
+                val cm = getSystemService(ClipboardManager::class.java)
+                cm?.setPrimaryClip(ClipData.newPlainText("Telegram Bot", "https://t.me/$uname"))
+                Toast.makeText(this, "Ссылка скопирована", Toast.LENGTH_SHORT).show()
+            }
+        }
+        b.toggleTokenVisBtn.setOnClickListener { togglePassword(b.tokenInput) }
+        b.toggleAuddVisBtn.setOnClickListener { togglePassword(b.auddTokenInput) }
         b.batteryBtn.setOnClickListener {
             runCatching {
                 startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
@@ -127,6 +156,7 @@ class MainActivity : AppCompatActivity() {
             Toast.makeText(this, "Очередь очищена", Toast.LENGTH_SHORT).show()
         }
         b.downloadAllQueueBtn.setOnClickListener {
+            if (isBatchDownloading) return@setOnClickListener
             val pending = QueueStore.pendingAll().reversed()
             if (pending.isEmpty()) {
                 Toast.makeText(this, "В очереди нет нескачанных треков", Toast.LENGTH_SHORT).show()
@@ -134,11 +164,19 @@ class MainActivity : AppCompatActivity() {
             }
             saveConfig()
             val cfg = BotConfig.load(applicationContext)
-            Toast.makeText(this, "Начинаю загрузку (${pending.size})...", Toast.LENGTH_SHORT).show()
-            lifecycleScope.launch(Dispatchers.IO) {
-                pending.forEach { item ->
-                    engine.processQueueItem(cfg, item, sendToTelegram = cfg.botToken.isNotBlank())
+            isBatchDownloading = true
+            b.downloadAllQueueBtn.isEnabled = false
+            b.downloadAllQueueBtn.text = "Загрузка (${pending.size})..."
+            lifecycleScope.launch {
+                withContext(Dispatchers.IO) {
+                    pending.forEach { item ->
+                        engine.processQueueItem(cfg, item, sendToTelegram = cfg.botToken.isNotBlank())
+                    }
                 }
+                isBatchDownloading = false
+                b.downloadAllQueueBtn.isEnabled = true
+                val left = QueueStore.pendingAll().size
+                b.downloadAllQueueBtn.text = if (left > 0) "Скачать все MP3 ($left)" else "Скачать все MP3"
             }
         }
 
@@ -153,6 +191,99 @@ class MainActivity : AppCompatActivity() {
         }
         b.autoStartCheck.setOnCheckedChangeListener { _, _ -> saveConfig() }
         b.queueModeCheck.setOnCheckedChangeListener { _, _ -> saveConfig() }
+        // Phase 1 LAN Sync controls
+        val savedPeer = LanSyncClient.loadPeer(this)
+        if (savedPeer.isConfigured) {
+            b.lanStatusText.text = "Подключён: ${savedPeer.name.ifBlank { savedPeer.host }}"
+            lifecycleScope.launch { LanSyncClient.ping(this@MainActivity) }
+        }
+        lifecycleScope.launch {
+            LanSyncClient.statusText.collect { text ->
+                b.lanStatusText.text = text
+            }
+        }
+        b.lanConnectBtn.setOnClickListener {
+            val raw = b.lanPairInput.text.toString().trim()
+            val peer = LanSyncClient.parsePairingUri(raw)
+            if (peer == null) {
+                Toast.makeText(this, "Неверный код подключения (tiktokmp3://pair?...)", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            LanSyncClient.savePeer(this, peer)
+            b.lanPairInput.text.clear()
+            lifecycleScope.launch {
+                val ok = LanSyncClient.ping(this@MainActivity)
+                if (ok) {
+                    LanSyncClient.syncQueue(this@MainActivity)
+                    Toast.makeText(this@MainActivity, "Подключено к ${peer.name}", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+        b.lanSyncBtn.setOnClickListener {
+            lifecycleScope.launch {
+                val res = LanSyncClient.syncQueue(this@MainActivity)
+                res.onSuccess { n ->
+                    Toast.makeText(this@MainActivity, "Синхронизировано (обновл.: $n)", Toast.LENGTH_SHORT).show()
+                }.onFailure { e ->
+                    Toast.makeText(this@MainActivity, "Ошибка: ${e.message}", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+        b.lanDownloadAllPcBtn.setOnClickListener {
+            lifecycleScope.launch {
+                val res = LanSyncClient.sendCommand(this@MainActivity, "download_all")
+                res.onSuccess {
+                    Toast.makeText(this@MainActivity, "Команда отправлена на ПК", Toast.LENGTH_SHORT).show()
+                }.onFailure { e ->
+                    Toast.makeText(this@MainActivity, "Не удалось: ${e.message}", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+        lifecycleScope.launch {
+            LanSyncClient.peerOnline.collect { online ->
+                val cfgPeer = LanSyncClient.loadPeer(this@MainActivity)
+                if (cfgPeer.isConfigured && online) {
+                    val botNote = if (LanSyncClient.peerBotRunning.value) " • бот на ПК" else ""
+                    b.lanHeroBadge.text = "💻 ${cfgPeer.name.ifBlank { "ПК" }} онлайн$botNote"
+                    b.lanHeroBadge.visibility = View.VISIBLE
+                } else {
+                    b.lanHeroBadge.visibility = View.GONE
+                }
+            }
+        }
+        b.lanHandoffToPcBtn.setOnClickListener {
+            lifecycleScope.launch {
+                val res = LanSyncClient.handoffBotToPc(this@MainActivity)
+                res.onSuccess {
+                    Toast.makeText(this@MainActivity, "Эстафета бота передана на ПК", Toast.LENGTH_SHORT).show()
+                }.onFailure { e ->
+                    Toast.makeText(this@MainActivity, "Не удалось: ${e.message}", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+        b.lanTakeBotBtn.setOnClickListener {
+            lifecycleScope.launch {
+                LanSyncClient.takeBotFromPc(this@MainActivity)
+                ensureNotifAndStart()
+                Toast.makeText(this@MainActivity, "Возвращаю бота на телефон", Toast.LENGTH_SHORT).show()
+            }
+        }
+        b.lanPushConfigBtn.setOnClickListener {
+            saveConfig()
+            lifecycleScope.launch {
+                val res = LanSyncClient.pushSafeConfig(this@MainActivity)
+                res.onSuccess {
+                    Toast.makeText(this@MainActivity, "Безопасные настройки отправлены на ПК", Toast.LENGTH_SHORT).show()
+                }.onFailure { e ->
+                    Toast.makeText(this@MainActivity, "Ошибка: ${e.message}", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+        b.lanDisconnectBtn.setOnClickListener {
+            LanSyncClient.disconnect(this)
+            Toast.makeText(this, "ПК отключён", Toast.LENGTH_SHORT).show()
+        }
+
         b.openTgBotBtn.setOnClickListener {
             val uname = BotState.botUsername.value.trim().removePrefix("@")
             if (uname.isNotEmpty()) {
@@ -277,9 +408,11 @@ class MainActivity : AppCompatActivity() {
                     b.heroSubtitle.text = "@$uname • локальный сервис"
                     b.openTgBotBtn.text = "✈️ Открыть @$uname"
                     b.openTgBotBtn.visibility = View.VISIBLE
+                    b.copyBotLinkBtn.visibility = View.VISIBLE
                 } else {
                     b.heroSubtitle.text = "Локальный сервис • без ограничений"
                     b.openTgBotBtn.visibility = View.GONE
+                    b.copyBotLinkBtn.visibility = View.GONE
                 }
             }
         }
@@ -306,10 +439,64 @@ class MainActivity : AppCompatActivity() {
                     engine.processQueueItem(cfg, item, sendToTelegram = cfg.botToken.isNotBlank())
                 }
             },
+            onPullFromPc = { item -> pullItemFromPc(item) },
             onRemove = { item -> QueueStore.remove(applicationContext, item.id) },
         )
         b.queueRecycler.layoutManager = LinearLayoutManager(this)
         b.queueRecycler.adapter = queueAdapter
+    }
+
+    private fun pullItemFromPc(item: QueueItem) {
+        if (item.sha256.length != 64) {
+            Toast.makeText(this, "На ПК ещё нет готового MP3 для этого трека", Toast.LENGTH_SHORT).show()
+            return
+        }
+        Toast.makeText(this, "Забираю MP3 с ПК по Wi-Fi...", Toast.LENGTH_SHORT).show()
+        lifecycleScope.launch {
+            val safeName = "${item.artist} - ${item.title}"
+                .replace(Regex("[<>:\"/\\\\|?*\\x00-\\x1F]"), "_")
+                .trim(' ', '.')
+                .ifBlank { "tiktok_audio" }
+                .take(90) + ".mp3"
+            val tmpDir = java.io.File(cacheDir, "tmp").apply { mkdirs() }
+            val tmpFile = java.io.File(tmpDir, "lan_${item.jobId.ifBlank { item.id.take(8) }}.mp3")
+            val res = LanSyncClient.pullBlobToFile(this@MainActivity, item.sha256, tmpFile)
+            res.onSuccess { file ->
+                val savedOk = withContext(Dispatchers.IO) {
+                    val cfg = BotConfig.load(this@MainActivity)
+                    runCatching {
+                        if (cfg.saveTreeUri.isNotBlank()) {
+                            val tree = androidx.documentfile.provider.DocumentFile.fromTreeUri(
+                                this@MainActivity,
+                                Uri.parse(cfg.saveTreeUri)
+                            )
+                            val doc = tree?.createFile("audio/mpeg", safeName)
+                            if (doc != null) {
+                                contentResolver.openOutputStream(doc.uri)?.use { out ->
+                                    file.inputStream().use { it.copyTo(out) }
+                                }
+                                true
+                            } else false
+                        } else {
+                            val musicDir = getExternalFilesDir(android.os.Environment.DIRECTORY_MUSIC) ?: filesDir
+                            musicDir.mkdirs()
+                            file.copyTo(java.io.File(musicDir, safeName), overwrite = true)
+                            true
+                        }
+                    }.getOrDefault(false)
+                }
+                tmpFile.delete()
+                if (savedOk) {
+                    BotState.log("LAN Sync: скачано с ПК → $safeName")
+                    Toast.makeText(this@MainActivity, "Сохранено: $safeName", Toast.LENGTH_SHORT).show()
+                } else {
+                    Toast.makeText(this@MainActivity, "Не удалось сохранить в выбранную папку", Toast.LENGTH_SHORT).show()
+                }
+            }.onFailure { e ->
+                tmpFile.delete()
+                Toast.makeText(this@MainActivity, "Сбой передачи с ПК: ${e.message}", Toast.LENGTH_SHORT).show()
+            }
+        }
     }
 
     private fun openPreviewDialog(item: QueueItem) {
@@ -445,6 +632,18 @@ class MainActivity : AppCompatActivity() {
             b.batteryStatusText.text = "Оптимизация включена — система может усыпить бота"
             b.batteryStatusText.setTextColor(ContextCompat.getColor(this, R.color.text_secondary))
         }
+    }
+
+    private fun togglePassword(field: EditText) {
+        val sel = field.selectionEnd
+        val isHidden = (field.inputType and InputType.TYPE_TEXT_VARIATION_PASSWORD) == InputType.TYPE_TEXT_VARIATION_PASSWORD
+        field.inputType = if (isHidden) {
+            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+        } else {
+            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+        }
+        field.typeface = Typeface.DEFAULT
+        if (sel >= 0 && sel <= field.text.length) field.setSelection(sel)
     }
 
     private fun renderLogs(entries: List<LogEntry>) {

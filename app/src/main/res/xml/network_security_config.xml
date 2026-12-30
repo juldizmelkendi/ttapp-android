@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- External APIs strictly require HTTPS -->
+    <domain-config cleartextTrafficPermitted="false">
+        <domain includeSubdomains="true">telegram.org</domain>
+        <domain includeSubdomains="true">tikwm.com</domain>
+        <domain includeSubdomains="true">audd.io</domain>
+        <domain includeSubdomains="true">shazam.com</domain>
+        <domain includeSubdomains="true">github.com</domain>
+    </domain-config>
+    <!-- Phase 1 LAN Sync HTTP fallback (replaced by pinned mTLS in Phase 2) -->
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>

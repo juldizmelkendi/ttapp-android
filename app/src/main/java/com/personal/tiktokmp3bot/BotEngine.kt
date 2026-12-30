@@ -7,7 +7,10 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.asRequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
+import java.io.File
+import java.io.FileInputStream
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URLEncoder
@@ -79,6 +82,90 @@ class BotEngine(private val ctx: Context) {
                 throw RuntimeException(json.optString("description", "Telegram API error"))
             }
             return json
+        }
+    }
+
+    private fun readPrefixBytes(file: File, maxBytes: Int): ByteArray {
+        val len = file.length().coerceAtMost(maxBytes.toLong()).toInt()
+        val out = ByteArray(len)
+        FileInputStream(file).use { input ->
+            var offset = 0
+            while (offset < len) {
+                val n = input.read(out, offset, len - offset)
+                if (n <= 0) break
+                offset += n
+            }
+            return if (offset == len) out else out.copyOf(offset)
+        }
+    }
+
+    private fun saveFileCopyToFolder(treeUriStr: String, fileName: String, audioFile: File, jobId: String) {
+        if (treeUriStr.isBlank()) return
+        runCatching {
+            val treeUri = Uri.parse(treeUriStr)
+            val dir = DocumentFile.fromTreeUri(ctx, treeUri) ?: return
+            val md = MessageDigest.getInstance("SHA-256")
+            FileInputStream(audioFile).use { input ->
+                val buf = ByteArray(16 * 1024)
+                while (true) {
+                    val n = input.read(buf)
+                    if (n <= 0) break
+                    md.update(buf, 0, n)
+                }
+            }
+            val hash = md.digest().joinToString("") { "%02x".format(it) }
+            val prefs = ctx.getSharedPreferences("tiktok_mp3_saved_hashes", Context.MODE_PRIVATE)
+            if (prefs.contains(hash)) {
+                BotState.log("[#$jobId] Копия уже сохранена ранее (пропуск дубля)")
+                return
+            }
+            val file = dir.createFile("audio/mpeg", fileName) ?: return
+            ctx.contentResolver.openOutputStream(file.uri)?.use { output ->
+                FileInputStream(audioFile).use { input -> input.copyTo(output) }
+            }
+            prefs.edit().putString(hash, fileName).apply()
+            BotState.log("[#$jobId] Сохранено в папку: $fileName")
+        }.onFailure {
+            BotState.log("[#$jobId] Ошибка сохранения копии: ${it.message}")
+        }
+    }
+
+    private fun tgSendAudioFile(
+        token: String,
+        chatId: String,
+        audioFile: File,
+        fileName: String,
+        title: String,
+        performer: String,
+        caption: String,
+        replyToMsgId: Long,
+        replyMarkup: JSONObject?,
+        thumbBytes: ByteArray?,
+    ) {
+        val mp = MultipartBody.Builder().setType(MultipartBody.FORM)
+            .addFormDataPart("chat_id", chatId)
+            .addFormDataPart("title", title.take(64))
+            .addFormDataPart("performer", performer.take(64))
+            .addFormDataPart("caption", caption.take(1024))
+            .addFormDataPart("audio", fileName, audioFile.asRequestBody(audioMime))
+        if (replyToMsgId > 0L) {
+            mp.addFormDataPart("reply_to_message_id", replyToMsgId.toString())
+        }
+        if (replyMarkup != null) {
+            mp.addFormDataPart("reply_markup", replyMarkup.toString())
+        }
+        if (thumbBytes != null && thumbBytes.isNotEmpty() && thumbBytes.size <= 200 * 1024) {
+            mp.addFormDataPart("thumbnail", "cover.jpg", thumbBytes.toRequestBody(imageMime))
+        }
+        val req = Request.Builder()
+            .url("https://api.telegram.org/bot$token/sendAudio")
+            .post(mp.build())
+            .build()
+        client.newCall(req).execute().use { resp ->
+            val json = JSONObject(resp.body?.string() ?: "{}")
+            if (!json.optBoolean("ok", false)) {
+                throw RuntimeException(json.optString("description", "Telegram sendAudio error"))
+            }
         }
     }
 
@@ -562,70 +649,70 @@ class BotEngine(private val ctx: Context) {
             var markup: JSONObject? = null
 
             val tmpAudioFile = downloadToTempFile(fresh.audioUrl, jobId)
-            val audioBytes = try {
-                tmpAudioFile.readBytes()
+            try {
+                var fileName = safeFileName(artist, title)
+
+                if (cfg.recognizeTracks) {
+                    BotState.setActivity("Определяю трек (#$jobId)...")
+                    val sampleBytes = readPrefixBytes(tmpAudioFile, 1_800_000)
+                    val shazamRec = runCatching {
+                        recognizeWithShazamNative(sampleBytes, jobId)
+                    }.onFailure { e ->
+                        BotState.log("[#$jobId] Shazam сбой, пробую AudD: ${e.message}")
+                    }.getOrNull()
+
+                    val rec = shazamRec ?: runCatching {
+                        recognizeWithAudd(sampleBytes, fileName, cfg.auddToken, jobId)
+                    }.onFailure { e ->
+                        BotState.log("[#$jobId] Ошибка распознавания AudD: ${e.message}")
+                    }.getOrNull()
+
+                    if (rec != null && rec.title.isNotBlank()) {
+                        title = rec.title
+                        artist = rec.artist.ifBlank { artist }
+                        album = rec.album
+                        if (rec.coverUrl.isNotBlank()) coverUrl = rec.coverUrl
+                        fileName = safeFileName(artist, title)
+                        markup = buildButtons(rec)
+                        BotState.recordRecognized(ctx)
+                        BotState.log("[#$jobId] Распознано (${rec.source}): $artist — $title")
+                    }
+                }
+
+                if (cfg.saveTreeUri.isNotBlank()) {
+                    saveFileCopyToFolder(cfg.saveTreeUri, fileName, tmpAudioFile, jobId)
+                }
+
+                if (sendToTelegram && cfg.botToken.isNotBlank() && fresh.chatId.isNotBlank()) {
+                    val thumbBytes = if (coverUrl.isNotBlank()) {
+                        runCatching { downloadBytes(coverUrl, maxBytes = 200L * 1024L) }.getOrNull()
+                    } else null
+
+                    val caption = buildString {
+                        append("🎵 ").append(artist).append(" — ").append(title)
+                        if (album.isNotBlank()) append("\n💿 Альбом: ").append(album)
+                        append("\n🔗 ").append(fresh.tiktokUrl)
+                        if (markup != null) append("\n\nПолная версия на площадках 👇")
+                    }
+
+                    BotState.setActivity("Отправляю MP3 (#$jobId)...")
+                    tgSendAudioFile(
+                        token = cfg.botToken,
+                        chatId = fresh.chatId,
+                        audioFile = tmpAudioFile,
+                        fileName = fileName,
+                        title = title,
+                        performer = artist,
+                        caption = caption,
+                        replyToMsgId = fresh.messageId,
+                        replyMarkup = markup,
+                        thumbBytes = thumbBytes,
+                    )
+                    BotState.recordSent(ctx)
+                    BotState.log("[#$jobId] Отправлено MP3: $fileName")
+                }
             } finally {
                 tmpAudioFile.delete()
-            }
-            var fileName = safeFileName(artist, title)
-
-            if (cfg.recognizeTracks) {
-                BotState.setActivity("Определяю трек (#$jobId)...")
-                val shazamRec = runCatching {
-                    recognizeWithShazamNative(audioBytes, jobId)
-                }.onFailure { e ->
-                    BotState.log("[#$jobId] Shazam сбой, пробую AudD: ${e.message}")
-                }.getOrNull()
-
-                val rec = shazamRec ?: runCatching {
-                    recognizeWithAudd(audioBytes, fileName, cfg.auddToken, jobId)
-                }.onFailure { e ->
-                    BotState.log("[#$jobId] Ошибка распознавания AudD: ${e.message}")
-                }.getOrNull()
-
-                if (rec != null && rec.title.isNotBlank()) {
-                    title = rec.title
-                    artist = rec.artist.ifBlank { artist }
-                    album = rec.album
-                    if (rec.coverUrl.isNotBlank()) coverUrl = rec.coverUrl
-                    fileName = safeFileName(artist, title)
-                    markup = buildButtons(rec)
-                    BotState.recordRecognized(ctx)
-                    BotState.log("[#$jobId] Распознано (${rec.source}): $artist — $title")
-                }
-            }
-
-            if (cfg.saveTreeUri.isNotBlank()) {
-                saveCopyToFolder(cfg.saveTreeUri, fileName, audioBytes, jobId)
-            }
-
-            if (sendToTelegram && cfg.botToken.isNotBlank() && fresh.chatId.isNotBlank()) {
-                val thumbBytes = if (coverUrl.isNotBlank()) {
-                    runCatching { downloadBytes(coverUrl, maxBytes = 200L * 1024L) }.getOrNull()
-                } else null
-
-                val caption = buildString {
-                    append("🎵 ").append(artist).append(" — ").append(title)
-                    if (album.isNotBlank()) append("\n💿 Альбом: ").append(album)
-                    append("\n🔗 ").append(fresh.tiktokUrl)
-                    if (markup != null) append("\n\nПолная версия на площадках 👇")
-                }
-
-                BotState.setActivity("Отправляю MP3 (#$jobId)...")
-                tgSendAudioBytes(
-                    token = cfg.botToken,
-                    chatId = fresh.chatId,
-                    audioBytes = audioBytes,
-                    fileName = fileName,
-                    title = title,
-                    performer = artist,
-                    caption = caption,
-                    replyToMsgId = fresh.messageId,
-                    replyMarkup = markup,
-                    thumbBytes = thumbBytes,
-                )
-                BotState.recordSent(ctx)
-                BotState.log("[#$jobId] Отправлено MP3: $fileName")
             }
 
             QueueStore.update(ctx, item.id) {
