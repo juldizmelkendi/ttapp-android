@@ -132,7 +132,10 @@ class BotEngine(private val ctx: Context) {
         val text = msg.optString("text", "").trim()
         if (text.isEmpty()) return
 
+        BotState.recordMessage(ctx, userId)
+
         if (!cfg.isAllowed(chatId, userId, username)) {
+            BotState.recordIgnored(ctx)
             BotState.log("Игнор (${cfg.accessMode}): ${if (username.isNotBlank()) "@$username" else userId}")
             return
         }
@@ -149,6 +152,7 @@ class BotEngine(private val ctx: Context) {
         val match = tiktokRegex.find(text) ?: return
         val url = match.value
         val jobId = makeJobId()
+        BotState.setActivity("Скачиваю звук (#$jobId)...")
         BotState.log("[#$jobId] Новая ссылка: $url")
 
         var statusMsgId: Long? = null
@@ -177,6 +181,7 @@ class BotEngine(private val ctx: Context) {
             var markup: JSONObject? = null
 
             if (cfg.recognizeTracks) {
+                BotState.setActivity("Определяю трек (#$jobId)...")
                 statusMsgId?.let { sid ->
                     runCatching {
                         tgPost(cfg.botToken, "editMessageText", JSONObject()
@@ -192,7 +197,7 @@ class BotEngine(private val ctx: Context) {
                     val apple = rec.optJSONObject("apple_music")?.optString("url") ?: ""
                     val spotify = rec.optJSONObject("spotify")?.optJSONObject("external_urls")?.optString("spotify") ?: ""
                     markup = buildButtons(artist, title, apple, spotify)
-                    BotState.recognizedCount.value += 1
+                    BotState.recordRecognized(ctx)
                     BotState.log("[#$jobId] Распознано: $artist — $title")
                 }
             }
@@ -224,8 +229,9 @@ class BotEngine(private val ctx: Context) {
                 .put("reply_to_message_id", msgId)
             if (markup != null) payload.put("reply_markup", markup)
 
+            BotState.setActivity("Отправляю MP3 (#$jobId)...")
             tgPost(cfg.botToken, "sendAudio", payload)
-            BotState.sentCount.value += 1
+            BotState.recordSent(ctx)
             BotState.log("[#$jobId] Отправлено MP3: $title")
 
             statusMsgId?.let { sid ->
@@ -234,7 +240,7 @@ class BotEngine(private val ctx: Context) {
                 }
             }
         } catch (err: Throwable) {
-            BotState.errorCount.value += 1
+            BotState.recordError(ctx)
             BotState.log("[#$jobId] Тех. ошибка: ${err.message}")
             val userMsg = "😔 Не получилось достать музыку.\n${humanizeError(err)}\n\n🔗 $url\nКод обращения: #$jobId"
             runCatching {
@@ -249,6 +255,10 @@ class BotEngine(private val ctx: Context) {
                         .put("text", userMsg)
                         .put("reply_to_message_id", msgId))
                 }
+            }
+        } finally {
+            if (BotState.running.value) {
+                BotState.setActivity("Онлайн • жду ссылки TikTok")
             }
         }
     }
