@@ -19,17 +19,23 @@ import java.util.concurrent.TimeUnit
 class BotEngine(private val ctx: Context) {
     private val client = OkHttpClient.Builder()
         .connectTimeout(20, TimeUnit.SECONDS)
-        .readTimeout(40, TimeUnit.SECONDS)
+        .readTimeout(45, TimeUnit.SECONDS)
         .build()
 
     private val jsonType = "application/json; charset=utf-8".toMediaType()
     private val tiktokRegex = Regex("https?://(?:www\\.|vm\\.|vt\\.|m\\.)?tiktok\\.com/[^\\s<>\\\"']+", RegexOption.IGNORE_CASE)
+
+    // tikwm.com free API strictly limits requests to ~1 req/sec
+    private val tikwmLock = Any()
+    private var lastTikwmCallMs = 0L
 
     fun makeJobId(): String = UUID.randomUUID().toString().replace("-", "").take(4).uppercase(Locale.US)
 
     fun humanizeError(err: Throwable): String {
         val raw = (err.message ?: "").lowercase(Locale.US)
         return when {
+            listOf("limit", "1 request", "429", "too many", "rate").any { raw.contains(it) } ->
+                "Сервис временно перегружен из-за очереди ссылок. Попробуй через пару секунд."
             listOf("private", "unavailable", "not available", "deleted", "404").any { raw.contains(it) } ->
                 "Это видео удалено, скрыто или закрыто настройками приватности."
             listOf("geo", "country", "region").any { raw.contains(it) } ->
@@ -56,19 +62,56 @@ class BotEngine(private val ctx: Context) {
         }
     }
 
-    fun fetchTikTokAudio(url: String): JSONObject {
+    private fun isRateLimitMsg(msg: String): Boolean {
+        val low = msg.lowercase(Locale.US)
+        return listOf("limit", "1 request", "429", "too many", "rate", "busy").any { low.contains(it) }
+    }
+
+    fun fetchTikTokAudio(url: String, jobId: String): JSONObject {
         val encoded = URLEncoder.encode(url, "UTF-8")
-        val req = Request.Builder()
-            .url("https://www.tikwm.com/api/?url=$encoded")
-            .get()
-            .build()
-        client.newCall(req).execute().use { resp ->
-            val root = JSONObject(resp.body?.string() ?: "{}")
-            if (root.optInt("code", -1) != 0) {
-                throw RuntimeException(root.optString("msg", "TikTok API error"))
+        var lastErr: Throwable? = null
+
+        for (attempt in 1..3) {
+            // Enforce >= 1.5s spacing between tikwm.com calls
+            synchronized(tikwmLock) {
+                val now = System.currentTimeMillis()
+                val waitMs = 1500L - (now - lastTikwmCallMs)
+                if (waitMs > 0) {
+                    Thread.sleep(waitMs)
+                }
+                lastTikwmCallMs = System.currentTimeMillis()
             }
-            return root.getJSONObject("data")
+
+            try {
+                val req = Request.Builder()
+                    .url("https://www.tikwm.com/api/?url=$encoded")
+                    .header("User-Agent", "Mozilla/5.0")
+                    .get()
+                    .build()
+                client.newCall(req).execute().use { resp ->
+                    val rawBody = resp.body?.string() ?: "{}"
+                    if (resp.code == 429) {
+                        throw RuntimeException("HTTP 429 rate limit")
+                    }
+                    val root = JSONObject(rawBody)
+                    if (root.optInt("code", -1) != 0) {
+                        throw RuntimeException(root.optString("msg", "TikTok API error"))
+                    }
+                    return root.getJSONObject("data")
+                }
+            } catch (e: Throwable) {
+                lastErr = e
+                val msg = e.message ?: ""
+                if (attempt < 3 && (isRateLimitMsg(msg) || msg.lowercase(Locale.US).contains("timeout"))) {
+                    val backoffMs = 1800L * attempt
+                    BotState.log("[#$jobId] Лимит API / таймаут (попытка $attempt/3), жду ${backoffMs}мс: $msg")
+                    Thread.sleep(backoffMs)
+                } else {
+                    throw e
+                }
+            }
         }
+        throw lastErr ?: RuntimeException("TikTok API error")
     }
 
     fun recognizeWithAudd(audioUrl: String, apiToken: String): JSONObject? {
@@ -153,7 +196,7 @@ class BotEngine(private val ctx: Context) {
         val url = match.value
         val jobId = makeJobId()
         BotState.setActivity("Скачиваю звук (#$jobId)...")
-        BotState.log("[#$jobId] Новая ссылка: $url")
+        BotState.log("[#$jobId] Обработка ссылки: $url")
 
         var statusMsgId: Long? = null
         if (cfg.replyStatus) {
@@ -171,7 +214,7 @@ class BotEngine(private val ctx: Context) {
         }
 
         try {
-            val data = fetchTikTokAudio(url)
+            val data = fetchTikTokAudio(url, jobId)
             val musicInfo = data.optJSONObject("music_info")
             val audioUrl = data.optString("music").ifBlank { musicInfo?.optString("play") ?: "" }
             if (audioUrl.isBlank()) throw RuntimeException("no audio url")

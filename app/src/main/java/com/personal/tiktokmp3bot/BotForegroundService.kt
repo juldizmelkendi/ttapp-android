@@ -20,8 +20,11 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.ArrayDeque
 
 class BotForegroundService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -29,6 +32,16 @@ class BotForegroundService : Service() {
     private var notifJob: Job? = null
     private lateinit var engine: BotEngine
     private lateinit var notificationManager: NotificationManager
+
+    // One ordered FIFO worker per user (prevents blocking other users while keeping each user's links sequential)
+    private val queueMutex = Mutex()
+    private val userQueues = mutableMapOf<String, ArrayDeque<JSONObject>>()
+    private val activeWorkers = mutableMapOf<String, Job>()
+
+    // At-least-once offset tracker across concurrent per-user workers
+    private val offsetLock = Any()
+    private val inflightUpdateIds = sortedSetOf<Long>()
+    private var committedOffset = 0L
 
     override fun onCreate() {
         super.onCreate()
@@ -61,6 +74,72 @@ class BotForegroundService : Service() {
         }
     }
 
+    private suspend fun enqueueForUser(userKey: String, msg: JSONObject, updateId: Long) {
+        msg.put("_update_id", updateId)
+        synchronized(offsetLock) {
+            inflightUpdateIds.add(updateId)
+        }
+        BotState.incQueue()
+
+        queueMutex.withLock {
+            val deque = userQueues.getOrPut(userKey) { ArrayDeque() }
+            deque.addLast(msg)
+
+            // Spawn a dedicated worker for this user if one isn't already running
+            if (activeWorkers[userKey]?.isActive != true) {
+                activeWorkers[userKey] = scope.launch {
+                    runUserWorker(userKey)
+                }
+            }
+        }
+    }
+
+    private suspend fun runUserWorker(userKey: String) {
+        val prefs = getSharedPreferences("tiktok_mp3_state", MODE_PRIVATE)
+        while (true) {
+            val nextMsg = queueMutex.withLock {
+                val deque = userQueues[userKey]
+                if (deque == null || deque.isEmpty()) {
+                    userQueues.remove(userKey)
+                    activeWorkers.remove(userKey)
+                    null
+                } else {
+                    deque.removeFirst()
+                }
+            } ?: break
+
+            val updateId = nextMsg.optLong("_update_id", -1L)
+            val liveCfg = BotConfig.load(applicationContext)
+            try {
+                engine.processMessage(liveCfg, nextMsg)
+            } catch (t: Throwable) {
+                BotState.log("Сбой воркера ($userKey): ${t.message}")
+            } finally {
+                BotState.decQueue()
+                if (updateId >= 0L) {
+                    val safeToCommit = synchronized(offsetLock) {
+                        inflightUpdateIds.remove(updateId)
+                        val minInflight = inflightUpdateIds.firstOrNull()
+                        val newCommit = if (minInflight != null) {
+                            minInflight
+                        } else {
+                            maxOf(committedOffset, updateId + 1)
+                        }
+                        if (newCommit > committedOffset) {
+                            committedOffset = newCommit
+                            newCommit
+                        } else {
+                            null
+                        }
+                    }
+                    if (safeToCommit != null) {
+                        prefs.edit().putLong("offset", safeToCommit).apply()
+                    }
+                }
+            }
+        }
+    }
+
     private fun startBot() {
         if (pollJob?.isActive == true) return
         val cfg = BotConfig.load(applicationContext)
@@ -73,6 +152,9 @@ class BotForegroundService : Service() {
         BotState.markStarted()
         BotState.setActivity("Подключаюсь к Telegram...")
         startNotificationObserver()
+
+        val prefs = getSharedPreferences("tiktok_mp3_state", MODE_PRIVATE)
+        committedOffset = prefs.getLong("offset", 0L)
 
         pollJob = scope.launch {
             runCatching {
@@ -88,14 +170,13 @@ class BotForegroundService : Service() {
                 return@launch
             }
 
-            val prefs = getSharedPreferences("tiktok_mp3_state", MODE_PRIVATE)
-            var offset = prefs.getLong("offset", 0L)
+            var fetchOffset = committedOffset
 
             while (isActive) {
                 val liveCfg = BotConfig.load(applicationContext)
                 runCatching {
                     val body = JSONObject()
-                        .put("offset", offset)
+                        .put("offset", fetchOffset)
                         .put("timeout", 20)
                         .put("allowed_updates", JSONArray().put("message"))
                     val res = engine.tgPost(liveCfg.botToken, "getUpdates", body)
@@ -103,15 +184,15 @@ class BotForegroundService : Service() {
                     for (i in 0 until arr.length()) {
                         val upd = arr.getJSONObject(i)
                         val updId = upd.optLong("update_id")
-                        if (updId + 1 > offset) {
-                            offset = updId + 1
+                        if (updId + 1 > fetchOffset) {
+                            fetchOffset = updId + 1
                         }
                         val msg = upd.optJSONObject("message")
                         if (msg != null) {
-                            launch {
-                                engine.processMessage(liveCfg, msg)
-                                prefs.edit().putLong("offset", offset).apply()
-                            }
+                            val fromId = msg.optJSONObject("from")?.optLong("id")?.toString()
+                            val chatId = msg.optJSONObject("chat")?.optLong("id")?.toString() ?: "unknown"
+                            val userKey = if (!fromId.isNullOrBlank()) fromId else chatId
+                            enqueueForUser(userKey, msg, updId)
                         }
                     }
                 }.onFailure {
@@ -146,7 +227,6 @@ class BotForegroundService : Service() {
         }
     }
 
-    // Android 15 (API 35) 6-hour daily dataSync foreground service limit safety handler
     override fun onTimeout(startId: Int, fgsType: Int) {
         BotState.log("Достигнут системный лимит фоновой работы Android (dataSync) — корректная остановка")
         stopBot("Остановлен системой (лимит времени)")
@@ -154,7 +234,6 @@ class BotForegroundService : Service() {
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
-        // Intentional no-op: keep daemon running after swipe from Recents (stopWithTask="false")
         if (BotState.running.value) {
             BotState.log("Приложение смахнуто из Недавних — продолжаю работу в фоне")
         }
@@ -166,6 +245,10 @@ class BotForegroundService : Service() {
         notifJob = null
         pollJob?.cancel()
         pollJob = null
+        activeWorkers.values.forEach { it.cancel() }
+        activeWorkers.clear()
+        userQueues.clear()
+        synchronized(offsetLock) { inflightUpdateIds.clear() }
         BotState.markStopped(reason)
         BotState.log("Бот остановлен ($reason).")
         stopForeground(STOP_FOREGROUND_REMOVE)

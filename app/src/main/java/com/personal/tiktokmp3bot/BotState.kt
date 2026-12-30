@@ -5,17 +5,20 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicInteger
 
 data class LogEntry(val ts: String, val msg: String)
 
 object BotState {
     private const val STATS_PREFS = "tiktok_mp3_stats"
     private var loaded = false
+    private val pendingCounter = AtomicInteger(0)
 
     val running = MutableStateFlow(false)
     val botUsername = MutableStateFlow("")
     val lastActivity = MutableStateFlow("Остановлен")
     val startedAtMs = MutableStateFlow(0L)
+    val queueSize = MutableStateFlow(0)
 
     val receivedCount = MutableStateFlow(0)
     val uniqueUsers = MutableStateFlow<Set<String>>(emptySet())
@@ -99,20 +102,37 @@ object BotState {
         log("Статистика сброшена")
     }
 
+    fun incQueue(): Int {
+        val v = pendingCounter.incrementAndGet()
+        queueSize.value = v
+        return v
+    }
+
+    fun decQueue(): Int {
+        val v = pendingCounter.updateAndGet { cur -> (cur - 1).coerceAtLeast(0) }
+        queueSize.value = v
+        return v
+    }
+
     fun markStarted() {
         running.value = true
         startedAtMs.value = System.currentTimeMillis()
+        pendingCounter.set(0)
+        queueSize.value = 0
         lastActivity.value = "Ожидаю ссылки TikTok..."
     }
 
     fun markStopped(reason: String = "Остановлен") {
         running.value = false
         startedAtMs.value = 0L
+        pendingCounter.set(0)
+        queueSize.value = 0
         lastActivity.value = reason
     }
 
     fun setActivity(text: String) {
-        lastActivity.value = text
+        val q = pendingCounter.get()
+        lastActivity.value = if (q > 0 && running.value) "$text • в очереди: $q" else text
     }
 
     fun log(msg: String) {
