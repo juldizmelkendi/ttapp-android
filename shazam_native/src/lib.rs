@@ -103,7 +103,8 @@ fn decode_mp3_to_mono_16k(mp3_bytes: Vec<u8>) -> Result<(Vec<i16>, u32), String>
         out.push((val * 32767.0) as i16);
     }
 
-    Ok((out, out.len() as u32))
+    let len = out.len() as u32;
+    Ok((out, len))
 }
 
 fn generate_shazam_sig(samples: &[i16], num_samples: u32) -> String {
