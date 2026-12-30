@@ -298,7 +298,7 @@ class BotForegroundService : Service() {
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle(title)
             .setContentText(text)
-            .setSmallIcon(android.R.drawable.ic_media_play)
+            .setSmallIcon(R.drawable.ic_notification)
             .setContentIntent(openPending)
             .setOngoing(true)
             .setOnlyAlertOnce(true)

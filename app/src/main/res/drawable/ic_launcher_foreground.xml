@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Minimalist music note + subtle soundwave bars centered in safe zone -->
+    <path
+        android:pathData="M57,33 L57,63 C54.8,61.2 51.9,60.2 48.7,60.5 C43.4,61 39.5,65.2 40,70 C40.5,74.8 45.2,78.2 50.5,77.7 C55.6,77.2 59.5,73.1 59.5,68.2 L62.5,68.2 L62.5,41.5 C66.2,44.2 70.6,45.8 75,46 L75,38.5 C69.2,38.1 64.1,35.4 62.5,31 L57,31 Z"
+        android:fillType="nonZero">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:endX="75"
+                android:endY="77"
+                android:startX="40"
+                android:startY="31"
+                android:type="linear">
+                <item android:color="#8AB4F8" android:offset="0" />
+                <item android:color="#B39DDB" android:offset="1" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Crisp soundwave accent bars on the left -->
+    <path
+        android:fillColor="#8AB4F8"
+        android:fillAlpha="0.85"
+        android:pathData="M34,47 C35.1,47 36,47.9 36,49 L36,59 C36,60.1 35.1,61 34,61 C32.9,61 32,60.1 32,59 L32,49 C32,47.9 32.9,47 34,47 Z" />
+    <path
+        android:fillColor="#A5B4FC"
+        android:fillAlpha="0.6"
+        android:pathData="M28,51 C29.1,51 30,51.9 30,53 L30,55 C30,56.1 29.1,57 28,57 C26.9,57 26,56.1 26,55 L26,53 C26,51.9 26.9,51 28,51 Z" />
+</vector>
