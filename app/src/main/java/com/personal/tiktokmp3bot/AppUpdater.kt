@@ -87,6 +87,7 @@ object AppUpdater {
         apkUrl: String,
         onProgress: (Int) -> Unit,
     ): File = withContext(Dispatchers.IO) {
+        require(apkUrl.startsWith("https://", ignoreCase = true)) { "Разрешено скачивание обновлений только по HTTPS" }
         val dir = File(context.cacheDir, "updates").apply { mkdirs() }
         val outFile = File(dir, "update.apk")
         val tmpFile = File(dir, "update.apk.tmp")

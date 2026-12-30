@@ -16,6 +16,9 @@ import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.view.Window
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.MediaController
 import android.widget.TextView
@@ -42,6 +45,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var queueAdapter: QueueAdapter
     private var pendingApkUrl: String = ""
     private var pendingVersion: String = ""
+    private var logFilterErrorsOnly: Boolean = false
 
     private val folderPicker = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri: Uri? ->
         if (uri != null) {
@@ -103,6 +107,16 @@ class MainActivity : AppCompatActivity() {
         b.saveBtn.setOnClickListener {
             saveConfig()
             Toast.makeText(this, "Настройки сохранены", Toast.LENGTH_SHORT).show()
+        }
+        b.logFilterBtn.setOnClickListener {
+            logFilterErrorsOnly = !logFilterErrorsOnly
+            b.logFilterBtn.text = if (logFilterErrorsOnly) "Фильтр: Ошибки" else "Фильтр: Все"
+            renderLogs(BotState.logs.value)
+        }
+        b.copyLogBtn.setOnClickListener {
+            val cm = getSystemService(ClipboardManager::class.java)
+            cm?.setPrimaryClip(ClipData.newPlainText("TikTokMP3BotLog", b.logView.text))
+            Toast.makeText(this, "Лог скопирован", Toast.LENGTH_SHORT).show()
         }
         b.resetStatsBtn.setOnClickListener {
             BotState.resetStats(applicationContext)
@@ -225,6 +239,7 @@ class MainActivity : AppCompatActivity() {
                 } else {
                     ""
                 }
+                updateRecognizerStatus()
                 delay(1000)
             }
         }
@@ -270,11 +285,7 @@ class MainActivity : AppCompatActivity() {
         }
         lifecycleScope.launch {
             BotState.logs.collectLatest { entries ->
-                b.logView.text = if (entries.isEmpty()) {
-                    "Событий пока нет"
-                } else {
-                    entries.joinToString("\n") { "[${it.ts}] ${it.msg}" }
-                }
+                renderLogs(entries)
             }
         }
 
@@ -326,15 +337,24 @@ class MainActivity : AppCompatActivity() {
             textSize = 12f
             setPadding(0, pad / 3, 0, pad / 2)
         }
-        val videoView = VideoView(this).apply {
+        val videoContainer = FrameLayout(this).apply {
+            setBackgroundColor(Color.BLACK)
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                (340 * resources.displayMetrics.density).toInt()
+                (380 * resources.displayMetrics.density).toInt()
+            )
+        }
+        val videoView = VideoView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                Gravity.CENTER
             )
             val mc = MediaController(this@MainActivity)
-            mc.setAnchorView(this)
+            mc.setAnchorView(videoContainer)
             setMediaController(mc)
         }
+        videoContainer.addView(videoView)
 
         val closeBtn = AppCompatButton(this).apply {
             text = "Закрыть"
@@ -354,7 +374,7 @@ class MainActivity : AppCompatActivity() {
 
         root.addView(titleView)
         root.addView(statusView)
-        root.addView(videoView)
+        root.addView(videoContainer)
         root.addView(closeBtn)
 
         dialog.setContentView(root)
@@ -427,6 +447,35 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun renderLogs(entries: List<LogEntry>) {
+        val filtered = if (logFilterErrorsOnly) {
+            entries.filter {
+                val m = it.msg.lowercase()
+                m.contains("ошибк") || m.contains("сбой") || m.contains("лимит") || m.contains("пауз")
+            }
+        } else {
+            entries
+        }
+        b.logView.text = if (filtered.isEmpty()) {
+            if (logFilterErrorsOnly) "Ошибок нет" else "Событий пока нет"
+        } else {
+            filtered.joinToString("\n") { "[${it.ts}] ${it.msg}" }
+        }
+    }
+
+    private fun updateRecognizerStatus() {
+        val shazamState = if (ShazamNative.isAvailable()) "Shazam JNI: готов" else "Shazam JNI: нет .so → AudD"
+        val now = System.currentTimeMillis()
+        val cd = BotState.auddCooldownUntilMs.value
+        val auddState = if (now < cd) {
+            val mins = ((cd - now) / 60000L).coerceAtLeast(1L)
+            "AudD: пауза ${mins}м"
+        } else {
+            "AudD: активен"
+        }
+        b.recognizerStatusText.text = "$shazamState • $auddState"
+    }
+
     private fun updateExtraStats() {
         b.extraStatsText.text =
             "Распознано треков: ${BotState.recognizedCount.value} • В игноре: ${BotState.ignoredCount.value}"
@@ -441,6 +490,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun selectTab(tab: Tab) {
+        b.mainScrollView.visibility = if (tab == Tab.QUEUE) View.GONE else View.VISIBLE
         b.screenBasic.visibility = if (tab == Tab.BASIC) View.VISIBLE else View.GONE
         b.statsGrid.visibility = if (tab == Tab.BASIC) View.VISIBLE else View.GONE
         b.screenQueue.visibility = if (tab == Tab.QUEUE) View.VISIBLE else View.GONE

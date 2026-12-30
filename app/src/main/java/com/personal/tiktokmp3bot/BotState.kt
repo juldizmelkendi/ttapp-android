@@ -19,6 +19,7 @@ object BotState {
     val lastActivity = MutableStateFlow("Остановлен")
     val startedAtMs = MutableStateFlow(0L)
     val queueSize = MutableStateFlow(0)
+    val auddCooldownUntilMs = MutableStateFlow(0L)
 
     val receivedCount = MutableStateFlow(0)
     val uniqueUsers = MutableStateFlow<Set<String>>(emptySet())
@@ -132,7 +133,7 @@ object BotState {
 
     fun setActivity(text: String) {
         val q = pendingCounter.get()
-        lastActivity.value = if (q > 0 && running.value) "$text • в очереди: $q" else text
+        lastActivity.value = if (q > 0 && running.value) "$text • задач: $q" else text
     }
 
     fun log(msg: String) {

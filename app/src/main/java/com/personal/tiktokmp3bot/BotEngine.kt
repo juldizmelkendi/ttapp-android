@@ -121,6 +121,43 @@ class BotEngine(private val ctx: Context) {
         }
     }
 
+    private fun downloadToTempFile(url: String, jobId: String, maxBytes: Long = 49L * 1024L * 1024L): java.io.File {
+        val dir = java.io.File(ctx.cacheDir, "tmp").apply { mkdirs() }
+        val tmp = java.io.File(dir, "job_${jobId}.mp3")
+        val req = Request.Builder()
+            .url(url)
+            .header("User-Agent", "Mozilla/5.0")
+            .get()
+            .build()
+        client.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                throw RuntimeException("HTTP ${resp.code} при скачивании файла")
+            }
+            val body = resp.body ?: throw RuntimeException("Пустой ответ сервера")
+            var total = 0L
+            body.byteStream().use { input ->
+                java.io.FileOutputStream(tmp).use { output ->
+                    val buf = ByteArray(16 * 1024)
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        total += n
+                        if (total > maxBytes) {
+                            tmp.delete()
+                            throw RuntimeException("too big: $total bytes")
+                        }
+                        output.write(buf, 0, n)
+                    }
+                }
+            }
+            if (total == 0L) {
+                tmp.delete()
+                throw RuntimeException("Пустой файл")
+            }
+        }
+        return tmp
+    }
+
     private fun downloadBytes(url: String, maxBytes: Long = 49L * 1024L * 1024L): ByteArray {
         val req = Request.Builder()
             .url(url)
@@ -189,7 +226,110 @@ class BotEngine(private val ctx: Context) {
         throw lastErr ?: RuntimeException("TikTok API error")
     }
 
-    private fun recognizeWithAudd(
+    private fun recognizeWithShazamNative(audioBytes: ByteArray, jobId: String): TrackRecognition? {
+        if (!ShazamNative.isAvailable()) return null
+        val sigUri = ShazamNative.signatureOrNull(audioBytes)
+        if (sigUri.isNullOrBlank()) {
+            BotState.log("[#$jobId] Shazam JNI: не удалось построить сигнатуру")
+            return null
+        }
+
+        val uuid1 = UUID.randomUUID().toString().uppercase(Locale.US)
+        val uuid2 = UUID.randomUUID().toString().uppercase(Locale.US)
+        val payload = JSONObject()
+            .put("timezone", "Europe/Kyiv")
+            .put("signature", JSONObject().put("uri", sigUri).put("samplems", 12000))
+            .put("timestamp", System.currentTimeMillis())
+            .put("context", JSONObject())
+            .put("geolocation", JSONObject())
+
+        val req = Request.Builder()
+            .url("https://amp.shazam.com/discovery/v5/en/US/android/-/tag/$uuid1/$uuid2")
+            .header("User-Agent", "Dalvik/2.1.0 (Linux; U; Android 13)")
+            .header("Accept", "application/json")
+            .post(payload.toString().toRequestBody(jsonType))
+            .build()
+
+        client.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                BotState.log("[#$jobId] Shazam API HTTP ${resp.code}, пробую AudD")
+                return null
+            }
+            val root = JSONObject(resp.body?.string() ?: "{}")
+            val track = root.optJSONObject("track") ?: return null
+            val title = track.optString("title").trim()
+            if (title.isBlank()) return null
+            val artist = track.optString("subtitle").trim()
+            val shazamUrl = track.optString("url").trim()
+            val coverUrl = track.optJSONObject("images")?.optString("coverart")?.trim() ?: ""
+
+            var appleUrl = ""
+            var spotifyUrl = ""
+            val hub = track.optJSONObject("hub")
+            val options = hub?.optJSONArray("options")
+            if (options != null) {
+                for (i in 0 until options.length()) {
+                    val acts = options.getJSONObject(i).optJSONArray("actions") ?: continue
+                    for (j in 0 until acts.length()) {
+                        val uri = acts.getJSONObject(j).optString("uri")
+                        if (uri.startsWith("https://music.apple.com")) {
+                            appleUrl = uri
+                            break
+                        }
+                    }
+                    if (appleUrl.isNotBlank()) break
+                }
+            }
+            val providers = hub?.optJSONArray("providers")
+            if (providers != null) {
+                for (i in 0 until providers.length()) {
+                    val p = providers.getJSONObject(i)
+                    if (p.optString("type").equals("SPOTIFY", ignoreCase = true)) {
+                        val acts = p.optJSONArray("actions") ?: continue
+                        for (j in 0 until acts.length()) {
+                            val uri = acts.getJSONObject(j).optString("uri")
+                            if (uri.startsWith("http")) {
+                                spotifyUrl = uri
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+
+            var album = ""
+            val sections = track.optJSONArray("sections")
+            if (sections != null) {
+                for (i in 0 until sections.length()) {
+                    val sec = sections.getJSONObject(i)
+                    if (sec.optString("type") == "SONG") {
+                        val meta = sec.optJSONArray("metadata") ?: continue
+                        for (j in 0 until meta.length()) {
+                            val m = meta.getJSONObject(j)
+                            val t = m.optString("title").lowercase(Locale.US)
+                            if (t == "album" || t == "альбом") {
+                                album = m.optString("text").trim()
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+
+            return TrackRecognition(
+                source = "Shazam (Rust JNI)",
+                title = title,
+                artist = artist,
+                album = album,
+                shazamUrl = shazamUrl,
+                appleUrl = appleUrl,
+                spotifyUrl = spotifyUrl,
+                coverUrl = coverUrl,
+            )
+        }
+    }
+
+        private fun recognizeWithAudd(
         audioBytes: ByteArray,
         fileName: String,
         apiToken: String,
@@ -225,6 +365,7 @@ class BotEngine(private val ctx: Context) {
                 val low = errMsg.lowercase(Locale.US)
                 if (listOf("limit", "quota", "daily", "invalid", "token", "authorized", "901", "900").any { low.contains(it) }) {
                     auddCooldownUntilMs = System.currentTimeMillis() + 3600_000L
+                    BotState.auddCooldownUntilMs.value = auddCooldownUntilMs
                     BotState.log("[#$jobId] AudD поставлен на паузу на 1 час (лимит/ключ): $errMsg")
                 } else {
                     BotState.log("[#$jobId] AudD ошибка: $errMsg")
@@ -420,15 +561,26 @@ class BotEngine(private val ctx: Context) {
             var coverUrl = fresh.coverUrl
             var markup: JSONObject? = null
 
-            val audioBytes = downloadBytes(fresh.audioUrl)
+            val tmpAudioFile = downloadToTempFile(fresh.audioUrl, jobId)
+            val audioBytes = try {
+                tmpAudioFile.readBytes()
+            } finally {
+                tmpAudioFile.delete()
+            }
             var fileName = safeFileName(artist, title)
 
             if (cfg.recognizeTracks) {
                 BotState.setActivity("Определяю трек (#$jobId)...")
-                val rec = runCatching {
+                val shazamRec = runCatching {
+                    recognizeWithShazamNative(audioBytes, jobId)
+                }.onFailure { e ->
+                    BotState.log("[#$jobId] Shazam сбой, пробую AudD: ${e.message}")
+                }.getOrNull()
+
+                val rec = shazamRec ?: runCatching {
                     recognizeWithAudd(audioBytes, fileName, cfg.auddToken, jobId)
                 }.onFailure { e ->
-                    BotState.log("[#$jobId] Ошибка распознавания: ${e.message}")
+                    BotState.log("[#$jobId] Ошибка распознавания AudD: ${e.message}")
                 }.getOrNull()
 
                 if (rec != null && rec.title.isNotBlank()) {
