@@ -17,8 +17,19 @@ import org.json.JSONObject
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetAddress
+import java.net.SocketTimeoutException
 import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
+
+data class DiscoveredPeer(
+    val host: String,
+    val port: Int,
+    val deviceId: String,
+    val deviceName: String,
+)
 
 data class LanPeer(
     val host: String = "",
@@ -318,6 +329,41 @@ object LanSyncClient {
                 peerOnline.value = false
                 BotState.log("LAN Sync команда не прошла: ${e.message}")
             }
+        }
+
+    /** UDP broadcast auto-discovery for Windows peers on local Wi-Fi (no tokens sent over UDP). */
+    suspend fun discoverPeers(timeoutMs: Int = 1800): List<DiscoveredPeer> =
+        withContext(Dispatchers.IO) {
+            val found = linkedMapOf<String, DiscoveredPeer>()
+            val probe = "TIKTOK_MP3_DISCOVER_V1".toByteArray(Charsets.UTF_8)
+            runCatching {
+                DatagramSocket().use { sock ->
+                    sock.broadcast = true
+                    sock.soTimeout = 350
+                    val bcast = InetAddress.getByName("255.255.255.255")
+                    sock.send(DatagramPacket(probe, probe.size, bcast, 17846))
+                    val deadline = System.currentTimeMillis() + timeoutMs
+                    val buf = ByteArray(1024)
+                    while (System.currentTimeMillis() < deadline) {
+                        val pkt = DatagramPacket(buf, buf.size)
+                        try {
+                            sock.receive(pkt)
+                            val ip = pkt.address?.hostAddress ?: continue
+                            if (!isPrivateLanHost(ip)) continue
+                            val text = String(pkt.data, 0, pkt.length, Charsets.UTF_8)
+                            val obj = JSONObject(text)
+                            if (obj.optString("app") != "tiktok-mp3-bot") continue
+                            val port = obj.optInt("port", 17845).coerceIn(1, 65535)
+                            val id = obj.optString("deviceId", ip)
+                            val name = obj.optString("deviceName", "Windows PC")
+                            found["$ip:$port"] = DiscoveredPeer(ip, port, id, name)
+                        } catch (_: SocketTimeoutException) {
+                            // keep listening until deadline
+                        }
+                    }
+                }
+            }
+            found.values.toList()
         }
 
     /** Phase 3: Active Poller Handoff — stop phone polling first to avoid Telegram 409 Conflict. */

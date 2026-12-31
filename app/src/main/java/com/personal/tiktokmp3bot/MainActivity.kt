@@ -61,8 +61,11 @@ class MainActivity : AppCompatActivity() {
                 uri,
                 Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
             )
-            b.saveDirText.text = uri.toString()
-            saveConfig()
+            val updated = BotConfig.load(applicationContext).copy(saveTreeUri = uri.toString())
+            BotConfig.save(applicationContext, updated)
+            b.saveDirText.text = runCatching {
+                androidx.documentfile.provider.DocumentFile.fromTreeUri(this, uri)?.name
+            }.getOrNull()?.takeIf { it.isNotBlank() }?.let { "📁 $it" } ?: uri.toString()
             Toast.makeText(this, "Папка выбрана", Toast.LENGTH_SHORT).show()
         }
     }
@@ -221,6 +224,32 @@ class MainActivity : AppCompatActivity() {
         lifecycleScope.launch {
             LanSyncClient.statusText.collect { text ->
                 b.lanStatusText.text = text
+            }
+        }
+        b.lanDiscoverBtn.setOnClickListener {
+            b.lanDiscoverBtn.isEnabled = false
+            b.lanDiscoverBtn.text = "Поиск в Wi-Fi..."
+            lifecycleScope.launch {
+                val peers = LanSyncClient.discoverPeers()
+                b.lanDiscoverBtn.isEnabled = true
+                b.lanDiscoverBtn.text = "🔎 Найти ПК в Wi-Fi"
+                if (peers.isEmpty()) {
+                    Toast.makeText(
+                        this@MainActivity,
+                        "ПК не найден. Проверь, что он в том же Wi-Fi и LAN Sync включён.",
+                        Toast.LENGTH_LONG
+                    ).show()
+                } else {
+                    val first = peers.first()
+                    val existing = LanSyncClient.loadPeer(this@MainActivity)
+                    val prefill = "tiktokmp3://pair?host=${first.host}&port=${first.port}&token=${existing.token}&name=${Uri.encode(first.deviceName)}&id=${Uri.encode(first.deviceId)}"
+                    b.lanPairInput.setText(prefill)
+                    Toast.makeText(
+                        this@MainActivity,
+                        "Найден ПК: ${first.deviceName} (${first.host}:${first.port}). Вставь токен и нажми «Подключить».",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
             }
         }
         b.lanConnectBtn.setOnClickListener {
@@ -974,7 +1003,13 @@ class MainActivity : AppCompatActivity() {
     private fun loadConfigToUi() {
         val cfg = BotConfig.load(this)
         b.tokenInput.setText(cfg.botToken)
-        b.saveDirText.text = cfg.saveTreeUri.ifBlank { "Папка не выбрана" }
+        b.saveDirText.text = if (cfg.saveTreeUri.isBlank()) {
+            "Папка не выбрана"
+        } else {
+            runCatching {
+                androidx.documentfile.provider.DocumentFile.fromTreeUri(this, Uri.parse(cfg.saveTreeUri))?.name
+            }.getOrNull()?.takeIf { it.isNotBlank() }?.let { "📁 $it" } ?: cfg.saveTreeUri
+        }
         b.autoStartCheck.isChecked = cfg.autoStart
         b.queueModeCheck.isChecked = cfg.queueMode
         b.recognizeCheck.isChecked = cfg.recognizeTracks
@@ -999,7 +1034,7 @@ class MainActivity : AppCompatActivity() {
             this,
             BotConfig(
                 botToken = b.tokenInput.text.toString(),
-                saveTreeUri = if (uriText == "Папка не выбрана") "" else uriText,
+                saveTreeUri = if (uriText == "Папка не выбрана" || uriText.startsWith("📁 ")) BotConfig.load(applicationContext).saveTreeUri else uriText,
                 autoStart = b.autoStartCheck.isChecked,
                 queueMode = b.queueModeCheck.isChecked,
                 accessMode = mode,

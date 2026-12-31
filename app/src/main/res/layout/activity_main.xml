@@ -404,10 +404,11 @@
                             android:layout_weight="1"
                             android:background="@drawable/bg_btn_secondary"
                             android:stateListAnimator="@null"
-                            android:text="Выбрать папку"
+                            android:text="📁 Выбрать папку"
                             android:textAllCaps="false"
-                            android:textColor="@color/text_primary"
-                            android:textSize="14sp" />
+                            android:textColor="@color/accent_solid"
+                            android:textSize="14sp"
+                            android:textStyle="bold" />
 
                         <androidx.appcompat.widget.AppCompatButton
                             android:id="@+id/openFolderBtn"
@@ -550,6 +551,19 @@
                         android:text="Не подключён"
                         android:textColor="@color/text_secondary"
                         android:textSize="12sp" />
+
+                    <androidx.appcompat.widget.AppCompatButton
+                        android:id="@+id/lanDiscoverBtn"
+                        android:layout_width="match_parent"
+                        android:layout_height="40dp"
+                        android:layout_marginTop="8dp"
+                        android:background="@drawable/bg_btn_secondary"
+                        android:stateListAnimator="@null"
+                        android:text="🔎 Найти ПК в Wi-Fi"
+                        android:textAllCaps="false"
+                        android:textColor="@color/accent_solid"
+                        android:textSize="13sp"
+                        android:textStyle="bold" />
 
                     <EditText
                         android:id="@+id/lanPairInput"
