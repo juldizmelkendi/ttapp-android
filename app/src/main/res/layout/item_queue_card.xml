@@ -72,6 +72,17 @@
                 android:textColor="@color/text_secondary"
                 android:textSize="12sp" />
 
+            <TextView
+                android:id="@+id/qDate"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="2dp"
+                android:ellipsize="end"
+                android:singleLine="true"
+                android:text="Сегодня, 12:00"
+                android:textColor="@color/text_muted"
+                android:textSize="10sp" />
+
             <LinearLayout
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
@@ -135,6 +146,20 @@
             android:textStyle="bold" />
 
         <androidx.appcompat.widget.AppCompatButton
+            android:id="@+id/qOpenFileBtn"
+            android:layout_width="wrap_content"
+            android:layout_height="38dp"
+            android:layout_marginStart="8dp"
+            android:background="@drawable/bg_btn_secondary"
+            android:paddingHorizontal="12dp"
+            android:stateListAnimator="@null"
+            android:text="Открыть"
+            android:textAllCaps="false"
+            android:textColor="@color/accent_solid"
+            android:textSize="12sp"
+            android:visibility="gone" />
+
+        <androidx.appcompat.widget.AppCompatButton
             android:id="@+id/qPullPcBtn"
             android:layout_width="wrap_content"
             android:layout_height="38dp"
@@ -145,6 +170,20 @@
             android:text="↓ С ПК"
             android:textAllCaps="false"
             android:textColor="@color/status_online"
+            android:textSize="12sp"
+            android:visibility="gone" />
+
+        <androidx.appcompat.widget.AppCompatButton
+            android:id="@+id/qTgLinkBtn"
+            android:layout_width="wrap_content"
+            android:layout_height="38dp"
+            android:layout_marginStart="8dp"
+            android:background="@drawable/bg_btn_secondary"
+            android:paddingHorizontal="10dp"
+            android:stateListAnimator="@null"
+            android:text="TG"
+            android:textAllCaps="false"
+            android:textColor="@color/accent_solid"
             android:textSize="12sp"
             android:visibility="gone" />
 

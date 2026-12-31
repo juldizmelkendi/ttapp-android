@@ -36,6 +36,10 @@ data class QueueItem(
     val updatedAtMs: Long = addedAtMs,
     val deletedAtMs: Long = 0L,
     val originDevice: String = "android",
+    // Step 2: History & safe file opening fields
+    val downloadedAtMs: Long = 0L,
+    val fileUri: String = "",
+    val sentMessageId: Long = 0L,
 ) {
     fun toJson(): JSONObject = JSONObject()
         .put("id", id)
@@ -60,6 +64,9 @@ data class QueueItem(
         .put("updatedAtMs", updatedAtMs)
         .put("deletedAtMs", deletedAtMs)
         .put("originDevice", originDevice)
+        .put("downloadedAtMs", downloadedAtMs)
+        .put("fileUri", fileUri)
+        .put("sentMessageId", sentMessageId)
 
     companion object {
         fun fromJson(o: JSONObject): QueueItem {
@@ -89,6 +96,9 @@ data class QueueItem(
                 updatedAtMs = o.optLong("updatedAtMs", added),
                 deletedAtMs = o.optLong("deletedAtMs", 0L),
                 originDevice = o.optString("originDevice", "android"),
+                downloadedAtMs = o.optLong("downloadedAtMs", 0L),
+                fileUri = o.optString("fileUri", ""),
+                sentMessageId = o.optLong("sentMessageId", 0L),
             )
         }
     }
@@ -162,7 +172,9 @@ object QueueStore {
                 rem.updatedAtMs > cur.updatedAtMs ||
                 (rem.updatedAtMs == cur.updatedAtMs && rem.deletedAtMs > cur.deletedAtMs)
             ) {
-                map[rem.id] = rem
+                // Keep device-local content:// URI when remote PC sends an empty fileUri
+                val keepFileUri = if (rem.fileUri.isBlank() && cur.fileUri.isNotBlank()) cur.fileUri else rem.fileUri
+                map[rem.id] = rem.copy(fileUri = keepFileUri)
                 changed++
             }
         }

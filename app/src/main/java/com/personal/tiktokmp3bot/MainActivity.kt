@@ -45,6 +45,11 @@ class MainActivity : AppCompatActivity() {
     private lateinit var b: ActivityMainBinding
     private lateinit var engine: BotEngine
     private lateinit var queueAdapter: QueueAdapter
+    private lateinit var userAdapter: UserAdapter
+    private var userFilterMode = 0 // 0=ALL, 1=WL, 2=BL
+    private var queueFilterMode = 0 // 0=ALL, 1=QUEUED, 2=DONE, 3=ERROR
+    private var queueUserFilterId = ""
+    private var queueUserFilterLabel = "" 
     private var pendingApkUrl: String = ""
     private var pendingVersion: String = ""
     private var logFilterErrorsOnly: Boolean = false
@@ -83,8 +88,11 @@ class MainActivity : AppCompatActivity() {
 
         b = ActivityMainBinding.inflate(layoutInflater)
         setContentView(b.root)
+        UiFeedback.attachToButtons(b.root)
 
         setupQueueRecycler()
+        UserStore.ensureLoaded(applicationContext)
+        setupUsersUi()
         loadConfigToUi()
         b.versionText.text = "Текущая версия: ${BuildConfig.VERSION_NAME}"
         selectTab(Tab.BASIC)
@@ -152,8 +160,21 @@ class MainActivity : AppCompatActivity() {
             Toast.makeText(this, "Счётчики сброшены", Toast.LENGTH_SHORT).show()
         }
         b.clearQueueBtn.setOnClickListener {
-            QueueStore.clearAll(applicationContext)
-            Toast.makeText(this, "Очередь очищена", Toast.LENGTH_SHORT).show()
+            val count = QueueStore.items.value.size
+            if (count == 0) {
+                Toast.makeText(this, "Очередь уже пуста", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            android.app.AlertDialog.Builder(this)
+                .setTitle("Очистить очередь?")
+                .setMessage("Будет удалено записей из истории и очереди: $count.")
+                .setNegativeButton("Отмена", null)
+                .setPositiveButton("Очистить") { _, _ ->
+                    QueueStore.clearAll(applicationContext)
+                    b.clearQueueBtn.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
+                    Toast.makeText(this, "Очередь очищена ($count)", Toast.LENGTH_SHORT).show()
+                }
+                .show()
         }
         b.downloadAllQueueBtn.setOnClickListener {
             if (isBatchDownloading) return@setOnClickListener
@@ -344,15 +365,27 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        // Queue/History filter controls
+        b.queueFilterAllBtn.setOnClickListener { queueFilterMode = 0; renderQueue() }
+        b.queueFilterQueuedBtn.setOnClickListener { queueFilterMode = 1; renderQueue() }
+        b.queueFilterDoneBtn.setOnClickListener { queueFilterMode = 2; renderQueue() }
+        b.queueFilterErrorBtn.setOnClickListener { queueFilterMode = 3; renderQueue() }
+        b.queueUserFilterChip.setOnClickListener {
+            queueUserFilterId = ""
+            queueUserFilterLabel = ""
+            b.queueUserFilterChip.visibility = View.GONE
+            renderQueue()
+        }
+        b.queueSearchInput.addTextChangedListener(object : android.text.TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) { renderQueue() }
+            override fun afterTextChanged(s: android.text.Editable?) {}
+        })
+
         // Observe QueueStore
         lifecycleScope.launch {
-            QueueStore.items.collectLatest { list ->
-                queueAdapter.submitList(list)
-                val pendingCount = list.count { it.status == QueueStatus.QUEUED || it.status == QueueStatus.ERROR }
-                b.tabQueue.text = if (pendingCount > 0) "Очередь ($pendingCount)" else "Очередь"
-                b.downloadAllQueueBtn.text = if (pendingCount > 0) "Скачать все MP3 ($pendingCount)" else "Скачать все MP3"
-                b.queueEmptyText.visibility = if (list.isEmpty()) View.VISIBLE else View.GONE
-                b.queueRecycler.visibility = if (list.isEmpty()) View.GONE else View.VISIBLE
+            QueueStore.items.collectLatest {
+                renderQueue()
             }
         }
 
@@ -440,10 +473,113 @@ class MainActivity : AppCompatActivity() {
                 }
             },
             onPullFromPc = { item -> pullItemFromPc(item) },
+            onOpenFile = { item -> openAudioFileSafely(item) },
+            onOpenTelegram = { item -> openTelegramForItem(item) },
             onRemove = { item -> QueueStore.remove(applicationContext, item.id) },
         )
         b.queueRecycler.layoutManager = LinearLayoutManager(this)
         b.queueRecycler.adapter = queueAdapter
+    }
+
+    private fun setupUsersUi() {
+        fun refreshFilterTabs() {
+            val activeBg = R.drawable.bg_tab_active
+            val idleBg = R.drawable.bg_btn_secondary
+            b.userFilterAllBtn.setBackgroundResource(if (userFilterMode == 0) activeBg else idleBg)
+            b.userFilterWlBtn.setBackgroundResource(if (userFilterMode == 1) activeBg else idleBg)
+            b.userFilterBlBtn.setBackgroundResource(if (userFilterMode == 2) activeBg else idleBg)
+            val accent = ContextCompat.getColor(this, R.color.accent_solid)
+            val muted = ContextCompat.getColor(this, R.color.text_secondary)
+            b.userFilterAllBtn.setTextColor(if (userFilterMode == 0) accent else muted)
+            b.userFilterWlBtn.setTextColor(if (userFilterMode == 1) accent else muted)
+            b.userFilterBlBtn.setTextColor(if (userFilterMode == 2) accent else muted)
+        }
+
+        fun renderUsers() {
+            val q = b.userSearchInput.text.toString().trim().lowercase()
+            val mode = when {
+                b.radioWhitelist.isChecked -> AccessMode.WHITELIST
+                b.radioBlacklist.isChecked -> AccessMode.BLACKLIST
+                else -> AccessMode.ALL
+            }
+            val listRaw = b.accessListInput.text.toString()
+            val filtered = UserStore.users.value.filter { u ->
+                val matchesText = q.isEmpty() ||
+                    u.displayName.lowercase().contains(q) ||
+                    u.username.lowercase().contains(q) ||
+                    u.userId.contains(q)
+                val inList = UserStore.isInList(u, listRaw)
+                val matchesMode = when (userFilterMode) {
+                    1 -> mode == AccessMode.WHITELIST && inList
+                    2 -> mode == AccessMode.BLACKLIST && inList
+                    else -> true
+                }
+                matchesText && matchesMode
+            }
+            userAdapter.submitList(filtered)
+            userAdapter.notifyDataSetChanged()
+            b.usersEmptyText.visibility = if (filtered.isEmpty()) View.VISIBLE else View.GONE
+        }
+
+        userAdapter = UserAdapter(
+            accessModeProvider = {
+                when {
+                    b.radioWhitelist.isChecked -> AccessMode.WHITELIST
+                    b.radioBlacklist.isChecked -> AccessMode.BLACKLIST
+                    else -> AccessMode.ALL
+                }
+            },
+            accessListProvider = { b.accessListInput.text.toString() },
+            onTapUser = { u ->
+                queueUserFilterId = u.userId
+                queueUserFilterLabel = u.label
+                b.queueUserFilterChip.text = "Фильтр: ${u.label} ✕"
+                b.queueUserFilterChip.visibility = View.VISIBLE
+                selectTab(Tab.QUEUE)
+                renderQueue()
+            },
+            onAddWhitelist = { u ->
+                val updated = UserStore.addUserToAccessList(b.accessListInput.text.toString(), u)
+                b.accessListInput.setText(updated)
+                b.radioWhitelist.isChecked = true
+                saveConfig()
+                renderUsers()
+                Toast.makeText(this, "${u.label} добавлен в белый список", Toast.LENGTH_SHORT).show()
+            },
+            onAddBlacklist = { u ->
+                val updated = UserStore.addUserToAccessList(b.accessListInput.text.toString(), u)
+                b.accessListInput.setText(updated)
+                b.radioBlacklist.isChecked = true
+                saveConfig()
+                renderUsers()
+                Toast.makeText(this, "${u.label} добавлен в чёрный список", Toast.LENGTH_SHORT).show()
+            },
+            onRemoveFromList = { u ->
+                val updated = UserStore.removeUserFromAccessList(b.accessListInput.text.toString(), u)
+                b.accessListInput.setText(updated)
+                saveConfig()
+                renderUsers()
+                Toast.makeText(this, "${u.label} убран из списка", Toast.LENGTH_SHORT).show()
+            },
+        )
+        b.usersRecycler.layoutManager = LinearLayoutManager(this)
+        b.usersRecycler.adapter = userAdapter
+
+        b.userFilterAllBtn.setOnClickListener { userFilterMode = 0; refreshFilterTabs(); renderUsers() }
+        b.userFilterWlBtn.setOnClickListener { userFilterMode = 1; refreshFilterTabs(); renderUsers() }
+        b.userFilterBlBtn.setOnClickListener { userFilterMode = 2; refreshFilterTabs(); renderUsers() }
+        b.userSearchInput.addTextChangedListener(object : android.text.TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) { renderUsers() }
+            override fun afterTextChanged(s: android.text.Editable?) {}
+        })
+        b.radioAll.setOnCheckedChangeListener { _, _ -> renderUsers() }
+        b.radioWhitelist.setOnCheckedChangeListener { _, _ -> renderUsers() }
+        b.radioBlacklist.setOnCheckedChangeListener { _, _ -> renderUsers() }
+
+        lifecycleScope.launch {
+            UserStore.users.collect { renderUsers() }
+        }
     }
 
     private fun pullItemFromPc(item: QueueItem) {
@@ -475,12 +611,19 @@ class MainActivity : AppCompatActivity() {
                                 contentResolver.openOutputStream(doc.uri)?.use { out ->
                                     file.inputStream().use { it.copyTo(out) }
                                 }
+                                QueueStore.update(this@MainActivity, item.id) {
+                                    it.copy(fileUri = doc.uri.toString(), downloadedAtMs = System.currentTimeMillis())
+                                }
                                 true
                             } else false
                         } else {
                             val musicDir = getExternalFilesDir(android.os.Environment.DIRECTORY_MUSIC) ?: filesDir
                             musicDir.mkdirs()
-                            file.copyTo(java.io.File(musicDir, safeName), overwrite = true)
+                            val dest = java.io.File(musicDir, safeName)
+                            file.copyTo(dest, overwrite = true)
+                            QueueStore.update(this@MainActivity, item.id) {
+                                it.copy(fileUri = Uri.fromFile(dest).toString(), downloadedAtMs = System.currentTimeMillis())
+                            }
                             true
                         }
                     }.getOrDefault(false)
@@ -496,6 +639,101 @@ class MainActivity : AppCompatActivity() {
                 tmpFile.delete()
                 Toast.makeText(this@MainActivity, "Сбой передачи с ПК: ${e.message}", Toast.LENGTH_SHORT).show()
             }
+        }
+    }
+
+    private fun renderQueue() {
+        val activeBg = R.drawable.bg_tab_active
+        val idleBg = R.drawable.bg_btn_secondary
+        val accent = ContextCompat.getColor(this, R.color.accent_solid)
+        val muted = ContextCompat.getColor(this, R.color.text_secondary)
+        val buttons = listOf(
+            b.queueFilterAllBtn,
+            b.queueFilterQueuedBtn,
+            b.queueFilterDoneBtn,
+            b.queueFilterErrorBtn,
+        )
+        buttons.forEachIndexed { idx, btn ->
+            btn.setBackgroundResource(if (queueFilterMode == idx) activeBg else idleBg)
+            btn.setTextColor(if (queueFilterMode == idx) accent else muted)
+        }
+
+        val all = QueueStore.items.value
+        val q = b.queueSearchInput.text.toString().trim().lowercase()
+        val filtered = all.filter { item ->
+            val okStatus = when (queueFilterMode) {
+                1 -> item.status == QueueStatus.QUEUED || item.status == QueueStatus.WORKING
+                2 -> item.status == QueueStatus.DONE
+                3 -> item.status == QueueStatus.ERROR
+                else -> true
+            }
+            val okUser = queueUserFilterId.isBlank() || item.userId == queueUserFilterId
+            val okQuery = q.isEmpty() ||
+                item.title.lowercase().contains(q) ||
+                item.artist.lowercase().contains(q) ||
+                item.album.lowercase().contains(q) ||
+                item.jobId.lowercase().contains(q) ||
+                item.userId.contains(q)
+            okStatus && okUser && okQuery
+        }
+        queueAdapter.submitList(filtered)
+        val pendingCount = all.count { it.status == QueueStatus.QUEUED || it.status == QueueStatus.ERROR }
+        b.tabQueue.text = if (pendingCount > 0) "Очередь ($pendingCount)" else "Очередь"
+        b.downloadAllQueueBtn.text = if (pendingCount > 0) "Скачать все MP3 ($pendingCount)" else "Скачать все MP3"
+        b.queueEmptyText.visibility = if (filtered.isEmpty()) View.VISIBLE else View.GONE
+        b.queueRecycler.visibility = if (filtered.isEmpty()) View.GONE else View.VISIBLE
+    }
+
+    private fun openTelegramForItem(item: QueueItem) {
+        val code = "#${item.jobId}"
+        val cb = getSystemService(android.content.ClipboardManager::class.java)
+        cb?.setPrimaryClip(android.content.ClipData.newPlainText("TikTok MP3 job", code))
+        val targetUrl = when {
+            item.chatId.startsWith("-100") && item.sentMessageId > 0L -> {
+                val cid = item.chatId.removePrefix("-100")
+                "https://t.me/c/$cid/${item.sentMessageId}"
+            }
+            BotState.botUsername.value.isNotBlank() -> {
+                "https://t.me/${BotState.botUsername.value.trim().removePrefix("@")}"
+            }
+            else -> ""
+        }
+        if (targetUrl.isBlank()) {
+            Toast.makeText(this, "Код $code скопирован (запусти бота, чтобы открыть чат)", Toast.LENGTH_SHORT).show()
+            return
+        }
+        try {
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(targetUrl)))
+            val note = if (item.chatId.startsWith("-100")) "Открыл сообщение в Telegram" else "Открыл чат с ботом • код $code скопирован"
+            Toast.makeText(this, note, Toast.LENGTH_SHORT).show()
+        } catch (_: android.content.ActivityNotFoundException) {
+            Toast.makeText(this, "Telegram не установлен • код $code скопирован", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun openAudioFileSafely(item: QueueItem) {
+        if (item.fileUri.isBlank()) {
+            Toast.makeText(this, "Файл не найден — скачай трек снова", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val uri = Uri.parse(item.fileUri)
+        val exists = if (uri.scheme == "content") {
+            androidx.documentfile.provider.DocumentFile.fromSingleUri(this, uri)?.exists() == true
+        } else {
+            java.io.File(uri.path ?: "").exists()
+        }
+        if (!exists) {
+            Toast.makeText(this, "Файл был удалён или перемещён", Toast.LENGTH_SHORT).show()
+            queueAdapter.invalidateFileCache(item.fileUri)
+            return
+        }
+        val intent = Intent(Intent.ACTION_VIEW)
+            .setDataAndType(uri, "audio/mpeg")
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        try {
+            startActivity(intent)
+        } catch (_: android.content.ActivityNotFoundException) {
+            Toast.makeText(this, "Не найден плеер для открытия MP3", Toast.LENGTH_SHORT).show()
         }
     }
 

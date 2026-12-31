@@ -99,7 +99,7 @@ class BotEngine(private val ctx: Context) {
         }
     }
 
-    private fun saveFileCopyToFolder(treeUriStr: String, fileName: String, audioFile: File, jobId: String) {
+    private fun saveFileCopyToFolder(treeUriStr: String, fileName: String, audioFile: File, jobId: String): String {
         if (treeUriStr.isBlank()) return
         runCatching {
             val treeUri = Uri.parse(treeUriStr)
@@ -117,17 +117,20 @@ class BotEngine(private val ctx: Context) {
             val prefs = ctx.getSharedPreferences("tiktok_mp3_saved_hashes", Context.MODE_PRIVATE)
             if (prefs.contains(hash)) {
                 BotState.log("[#$jobId] Копия уже сохранена ранее (пропуск дубля)")
-                return
+                return prefs.getString("${hash}_uri", "") ?: ""
             }
-            val file = dir.createFile("audio/mpeg", fileName) ?: return
+            val file = dir.createFile("audio/mpeg", fileName) ?: return ""
             ctx.contentResolver.openOutputStream(file.uri)?.use { output ->
                 FileInputStream(audioFile).use { input -> input.copyTo(output) }
             }
-            prefs.edit().putString(hash, fileName).apply()
+            val uriStr = file.uri.toString()
+            prefs.edit().putString(hash, fileName).putString("${hash}_uri", uriStr).apply()
             BotState.log("[#$jobId] Сохранено в папку: $fileName")
+            return uriStr
         }.onFailure {
             BotState.log("[#$jobId] Ошибка сохранения копии: ${it.message}")
         }
+        return ""
     }
 
     private fun tgSendAudioFile(
@@ -141,7 +144,7 @@ class BotEngine(private val ctx: Context) {
         replyToMsgId: Long,
         replyMarkup: JSONObject?,
         thumbBytes: ByteArray?,
-    ) {
+    ): Long {
         val mp = MultipartBody.Builder().setType(MultipartBody.FORM)
             .addFormDataPart("chat_id", chatId)
             .addFormDataPart("title", title.take(64))
@@ -161,50 +164,12 @@ class BotEngine(private val ctx: Context) {
             .url("https://api.telegram.org/bot$token/sendAudio")
             .post(mp.build())
             .build()
-        client.newCall(req).execute().use { resp ->
+        return client.newCall(req).execute().use { resp ->
             val json = JSONObject(resp.body?.string() ?: "{}")
             if (!json.optBoolean("ok", false)) {
                 throw RuntimeException(json.optString("description", "Telegram sendAudio error"))
             }
-        }
-    }
-
-    private fun tgSendAudioBytes(
-        token: String,
-        chatId: String,
-        audioBytes: ByteArray,
-        fileName: String,
-        title: String,
-        performer: String,
-        caption: String,
-        replyToMsgId: Long,
-        replyMarkup: JSONObject?,
-        thumbBytes: ByteArray?,
-    ) {
-        val mp = MultipartBody.Builder().setType(MultipartBody.FORM)
-            .addFormDataPart("chat_id", chatId)
-            .addFormDataPart("title", title.take(64))
-            .addFormDataPart("performer", performer.take(64))
-            .addFormDataPart("caption", caption.take(1024))
-            .addFormDataPart("audio", fileName, audioBytes.toRequestBody(audioMime))
-        if (replyToMsgId > 0L) {
-            mp.addFormDataPart("reply_to_message_id", replyToMsgId.toString())
-        }
-        if (replyMarkup != null) {
-            mp.addFormDataPart("reply_markup", replyMarkup.toString())
-        }
-        if (thumbBytes != null && thumbBytes.isNotEmpty() && thumbBytes.size <= 200 * 1024) {
-            mp.addFormDataPart("thumbnail", "cover.jpg", thumbBytes.toRequestBody(imageMime))
-        }
-        val req = Request.Builder()
-            .url("https://api.telegram.org/bot$token/sendAudio")
-            .post(mp.build())
-            .build()
-        client.newCall(req).execute().use { resp ->
-            val json = JSONObject(resp.body?.string() ?: "{}")
-            if (!json.optBoolean("ok", false)) {
-                throw RuntimeException(json.optString("description", "Telegram sendAudio error"))
-            }
+            json.optJSONObject("result")?.optLong("message_id", 0L) ?: 0L
         }
     }
 
@@ -679,8 +644,10 @@ class BotEngine(private val ctx: Context) {
                     }
                 }
 
+                var savedFileUri = ""
+                var sentMsgId = 0L
                 if (cfg.saveTreeUri.isNotBlank()) {
-                    saveFileCopyToFolder(cfg.saveTreeUri, fileName, tmpAudioFile, jobId)
+                    savedFileUri = saveFileCopyToFolder(cfg.saveTreeUri, fileName, tmpAudioFile, jobId)
                 }
 
                 if (sendToTelegram && cfg.botToken.isNotBlank() && fresh.chatId.isNotBlank()) {
@@ -696,7 +663,7 @@ class BotEngine(private val ctx: Context) {
                     }
 
                     BotState.setActivity("Отправляю MP3 (#$jobId)...")
-                    tgSendAudioFile(
+                    sentMsgId = tgSendAudioFile(
                         token = cfg.botToken,
                         chatId = fresh.chatId,
                         audioFile = tmpAudioFile,
@@ -709,6 +676,7 @@ class BotEngine(private val ctx: Context) {
                         thumbBytes = thumbBytes,
                     )
                     BotState.recordSent(ctx)
+                    UserStore.recordSent(ctx, fresh.userId)
                     BotState.log("[#$jobId] Отправлено MP3: $fileName")
                 }
             } finally {
@@ -721,6 +689,9 @@ class BotEngine(private val ctx: Context) {
                     artist = artist,
                     album = album,
                     coverUrl = coverUrl,
+                    downloadedAtMs = System.currentTimeMillis(),
+                    fileUri = if (savedFileUri.isNotBlank()) savedFileUri else it.fileUri,
+                    sentMessageId = if (sentMsgId > 0L) sentMsgId else it.sentMessageId,
                     status = QueueStatus.DONE,
                     errorNote = "",
                 )
@@ -826,13 +797,19 @@ class BotEngine(private val ctx: Context) {
         val userId = from?.optLong("id")?.toString() ?: chatId
         val username = from?.optString("username")?.ifBlank { chat.optString("username", "") } ?: ""
         val msgId = msg.optLong("message_id")
-        val text = msg.optString("text", "").trim()
+        val text = msg.optString("text", msg.optString("caption", "")).trim()
         if (text.isEmpty()) return
 
+        val displayName = listOf(
+            from?.optString("first_name").orEmpty(),
+            from?.optString("last_name").orEmpty(),
+        ).filter { it.isNotBlank() }.joinToString(" ").ifBlank { chat.optString("title", "") }
+        UserStore.recordSeen(ctx, userId, chatId, username, displayName)
         BotState.recordMessage(ctx, userId)
 
         if (!cfg.isAllowed(chatId, userId, username)) {
             BotState.recordIgnored(ctx)
+            UserStore.recordIgnored(ctx, userId)
             BotState.log("Игнор (${cfg.accessMode}): ${if (username.isNotBlank()) "@$username" else userId}")
             return
         }
@@ -848,29 +825,78 @@ class BotEngine(private val ctx: Context) {
             return
         }
 
-        val match = tiktokRegex.find(text) ?: return
-        val url = match.value
-
-        try {
-            val item = scanToQueue(url, chatId, userId, msgId)
-            if (cfg.queueMode) {
-                sendOrUpdateQueueSummary(cfg, chatId, msgId)
-            } else {
-                processQueueItem(cfg, item, sendToTelegram = true)
+        val rawUrls = LinkedHashSet<String>()
+        val seenNorm = HashSet<String>()
+        fun addCandidate(raw: String) {
+            val cleaned = raw.trim().trimEnd('.', ',', ';', ')', ']', '!', '?', '>', '"', '\'', '»')
+            if (cleaned.isBlank() || !tiktokRegex.containsMatchIn(cleaned)) return
+            val norm = cleaned.substringBefore('?').trimEnd('/').lowercase()
+            if (seenNorm.add(norm)) rawUrls.add(cleaned)
+        }
+        tiktokRegex.findAll(text).forEach { addCandidate(it.value) }
+        // Also extract hidden hyperlinks (text_link) from text & caption entities
+        listOf("entities", "caption_entities").forEach { key ->
+            val arr = msg.optJSONArray(key) ?: return@forEach
+            for (i in 0 until arr.length()) {
+                val ent = arr.optJSONObject(i) ?: continue
+                if (ent.optString("type") == "text_link") {
+                    addCandidate(ent.optString("url"))
+                }
             }
-        } catch (err: Throwable) {
-            BotState.recordError(ctx)
-            val jobId = makeJobId()
-            BotState.log("[#$jobId] Ошибка сканирования: ${err.message}")
-            runCatching {
-                tgPost(
-                    cfg.botToken,
-                    "sendMessage",
-                    JSONObject()
-                        .put("chat_id", chatId)
-                        .put("text", "😔 Не получилось прочитать ролик.\n${humanizeError(err)}\n\n🔗 $url\nКод обращения: #$jobId")
-                        .put("reply_to_message_id", msgId)
-                )
+        }
+        val urls = rawUrls.toList()
+        if (urls.isEmpty()) return
+
+        UserStore.recordLinks(ctx, userId, urls.size)
+        if (urls.size > 1) {
+            BotState.log("Найдено ссылок в одном сообщении: ${urls.size}")
+        }
+
+        var addedCount = 0
+        val failedUrls = mutableListOf<String>()
+        try {
+            for (url in urls) {
+                try {
+                    val item = scanToQueue(url, chatId, userId, msgId)
+                    addedCount++
+                    if (!cfg.queueMode) {
+                        processQueueItem(cfg, item, sendToTelegram = true)
+                    }
+                } catch (err: Throwable) {
+                    BotState.recordError(ctx)
+                    UserStore.recordError(ctx, userId)
+                    val jobId = makeJobId()
+                    failedUrls.add(url)
+                    BotState.log("[#$jobId] Ошибка сканирования: ${err.message}")
+                    if (urls.size == 1) {
+                        runCatching {
+                            tgPost(
+                                cfg.botToken,
+                                "sendMessage",
+                                JSONObject()
+                                    .put("chat_id", chatId)
+                                    .put("text", "😔 Не получилось прочитать ролик.\n${humanizeError(err)}\n\n🔗 $url\nКод обращения: #$jobId")
+                                    .put("reply_to_message_id", msgId)
+                            )
+                        }
+                    }
+                }
+            }
+            if (cfg.queueMode && addedCount > 0) {
+                sendOrUpdateQueueSummary(cfg, chatId, msgId)
+            }
+            if (urls.size > 1 && failedUrls.isNotEmpty()) {
+                val note = failedUrls.take(5).joinToString("\n")
+                runCatching {
+                    tgPost(
+                        cfg.botToken,
+                        "sendMessage",
+                        JSONObject()
+                            .put("chat_id", chatId)
+                            .put("text", "⚠️ Добавлено: $addedCount из ${urls.size}. Не удалось прочитать:\n$note")
+                            .put("reply_to_message_id", msgId)
+                    )
+                }
             }
         } finally {
             if (BotState.running.value) {

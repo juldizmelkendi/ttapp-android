@@ -2,6 +2,13 @@ package com.personal.tiktokmp3bot
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.net.Uri
+import androidx.documentfile.provider.DocumentFile
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Date
+import java.util.Locale
 import android.util.LruCache
 import android.view.LayoutInflater
 import android.view.View
@@ -24,10 +31,18 @@ class QueueAdapter(
     private val onPreview: (QueueItem) -> Unit,
     private val onDownload: (QueueItem) -> Unit,
     private val onPullFromPc: (QueueItem) -> Unit,
+    private val onOpenFile: (QueueItem) -> Unit,
+    private val onOpenTelegram: (QueueItem) -> Unit,
     private val onRemove: (QueueItem) -> Unit,
 ) : ListAdapter<QueueItem, QueueAdapter.VH>(DIFF) {
 
     private val coverCache = object : LruCache<String, Bitmap>(48) {}
+    private val fileExistsCache = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
+
+    fun invalidateFileCache(uriStr: String) {
+        if (uriStr.isNotBlank()) fileExistsCache.remove(uriStr)
+        notifyDataSetChanged()
+    }
 
     override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): VH {
         val v = LayoutInflater.from(parent.context).inflate(R.layout.item_queue_card, parent, false)
@@ -40,6 +55,7 @@ class QueueAdapter(
 
         holder.title.text = item.title.ifBlank { "TikTok Audio" }
         holder.artist.text = item.artist.ifBlank { "TikTok" }
+        holder.date.text = formatDate(if (item.downloadedAtMs > 0L) item.downloadedAtMs else item.addedAtMs)
         if (item.durationSec > 0) {
             val m = item.durationSec / 60
             val s = item.durationSec % 60
@@ -69,16 +85,58 @@ class QueueAdapter(
             else -> "↓ MP3"
         }
 
+        val hasLocalUri = item.fileUri.isNotBlank()
+        val cachedExists = if (hasLocalUri) fileExistsCache[item.fileUri] else null
+        if (hasLocalUri && cachedExists == null) {
+            val targetUri = item.fileUri
+            scope.launch {
+                val ok = withContext(Dispatchers.IO) {
+                    runCatching {
+                        val u = Uri.parse(targetUri)
+                        if (u.scheme == "content") {
+                            DocumentFile.fromSingleUri(ctx.applicationContext, u)?.exists() == true
+                        } else {
+                            File(u.path ?: "").exists()
+                        }
+                    }.getOrDefault(false)
+                }
+                fileExistsCache[targetUri] = ok
+                val idx = currentList.indexOfFirst { it.id == item.id }
+                if (idx >= 0) notifyItemChanged(idx)
+            }
+        }
+        val localExists = cachedExists == true
         val hasRemoteHash = item.sha256.length == 64 && item.localPath.isNotBlank()
         val peerOnline = LanSyncClient.peerOnline.value
-        if (hasRemoteHash) {
-            holder.locationBadge.text = if (peerOnline) "• На ПК" else "• MP3 готов"
-            holder.locationBadge.visibility = View.VISIBLE
-        } else {
-            holder.locationBadge.visibility = View.GONE
+        when {
+            hasLocalUri && cachedExists == false -> {
+                holder.locationBadge.text = "• Файл удалён"
+                holder.locationBadge.setTextColor(ContextCompat.getColor(ctx, R.color.danger_text))
+                holder.locationBadge.visibility = View.VISIBLE
+            }
+            localExists && hasRemoteHash -> {
+                holder.locationBadge.text = "• На обоих"
+                holder.locationBadge.setTextColor(ContextCompat.getColor(ctx, R.color.status_online))
+                holder.locationBadge.visibility = View.VISIBLE
+            }
+            localExists -> {
+                holder.locationBadge.text = "• На телефоне"
+                holder.locationBadge.setTextColor(ContextCompat.getColor(ctx, R.color.status_online))
+                holder.locationBadge.visibility = View.VISIBLE
+            }
+            hasRemoteHash -> {
+                holder.locationBadge.text = if (peerOnline) "• На ПК" else "• MP3 готов"
+                holder.locationBadge.setTextColor(ContextCompat.getColor(ctx, R.color.status_online))
+                holder.locationBadge.visibility = View.VISIBLE
+            }
+            else -> holder.locationBadge.visibility = View.GONE
         }
-        holder.pullPcBtn.visibility = if (peerOnline && item.sha256.length == 64) View.VISIBLE else View.GONE
+        holder.openFileBtn.visibility = if (localExists) View.VISIBLE else View.GONE
+        holder.openFileBtn.setOnClickListener { onOpenFile(item) }
+        holder.pullPcBtn.visibility = if (peerOnline && item.sha256.length == 64 && !localExists) View.VISIBLE else View.GONE
         holder.pullPcBtn.setOnClickListener { onPullFromPc(item) }
+        holder.tgLinkBtn.visibility = if (item.sentMessageId > 0L) View.VISIBLE else View.GONE
+        holder.tgLinkBtn.setOnClickListener { onOpenTelegram(item) }
 
         holder.previewBtn.setOnClickListener { onPreview(item) }
         holder.downloadBtn.setOnClickListener { onDownload(item) }
@@ -133,10 +191,35 @@ class QueueAdapter(
         val artist: TextView = v.findViewById(R.id.qArtist)
         val status: TextView = v.findViewById(R.id.qStatus)
         val locationBadge: TextView = v.findViewById(R.id.qLocationBadge)
+        val date: TextView = v.findViewById(R.id.qDate)
+        val openFileBtn: AppCompatButton = v.findViewById(R.id.qOpenFileBtn)
         val pullPcBtn: AppCompatButton = v.findViewById(R.id.qPullPcBtn)
+        val tgLinkBtn: AppCompatButton = v.findViewById(R.id.qTgLinkBtn)
         val previewBtn: AppCompatButton = v.findViewById(R.id.qPreviewBtn)
         val downloadBtn: AppCompatButton = v.findViewById(R.id.qDownloadBtn)
         val removeBtn: AppCompatButton = v.findViewById(R.id.qRemoveBtn)
+
+        init {
+            UiFeedback.applyPressEffect(previewBtn)
+            UiFeedback.applyPressEffect(downloadBtn)
+            UiFeedback.applyPressEffect(openFileBtn)
+            UiFeedback.applyPressEffect(pullPcBtn)
+            UiFeedback.applyPressEffect(tgLinkBtn)
+            UiFeedback.applyPressEffect(removeBtn)
+        }
+    }
+
+    private fun formatDate(tsMs: Long): String {
+        val cal = Calendar.getInstance()
+        val today = cal.get(Calendar.DAY_OF_YEAR)
+        val year = cal.get(Calendar.YEAR)
+        val tCal = Calendar.getInstance().apply { timeInMillis = tsMs }
+        val timeStr = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(tsMs))
+        return when {
+            tCal.get(Calendar.YEAR) == year && tCal.get(Calendar.DAY_OF_YEAR) == today -> "Сегодня, $timeStr"
+            tCal.get(Calendar.YEAR) == year && tCal.get(Calendar.DAY_OF_YEAR) == today - 1 -> "Вчера, $timeStr"
+            else -> SimpleDateFormat("d MMM, HH:mm", Locale.getDefault()).format(Date(tsMs))
+        }
     }
 
     companion object {
