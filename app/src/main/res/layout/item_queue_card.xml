@@ -188,6 +188,20 @@
             android:visibility="gone" />
 
         <androidx.appcompat.widget.AppCompatButton
+            android:id="@+id/qFullRetryBtn"
+            android:layout_width="wrap_content"
+            android:layout_height="38dp"
+            android:layout_marginStart="8dp"
+            android:background="@drawable/bg_btn_secondary"
+            android:paddingHorizontal="12dp"
+            android:stateListAnimator="@null"
+            android:text="Full↻"
+            android:textAllCaps="false"
+            android:textColor="@color/accent_solid"
+            android:textSize="12sp"
+            android:visibility="gone" />
+
+        <androidx.appcompat.widget.AppCompatButton
             android:id="@+id/qRemoveBtn"
             android:layout_width="40dp"
             android:layout_height="38dp"

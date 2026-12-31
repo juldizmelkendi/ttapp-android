@@ -42,6 +42,7 @@ class BotForegroundService : Service() {
     private val offsetLock = Any()
     private val inflightUpdateIds = sortedSetOf<Long>()
     private var committedOffset = 0L
+    private val processedIds = java.util.Collections.synchronizedSet(LinkedHashSet<Long>())
 
     override fun onCreate() {
         super.onCreate()
@@ -140,6 +141,15 @@ class BotForegroundService : Service() {
                     if (safeToCommit != null) {
                         prefs.edit().putLong("offset", safeToCommit).apply()
                     }
+                    val idsSnapshot = synchronized(processedIds) {
+                        processedIds.add(updateId)
+                        while (processedIds.size > 400) {
+                            val iter = processedIds.iterator()
+                            if (iter.hasNext()) { iter.next(); iter.remove() } else break
+                        }
+                        processedIds.joinToString(",")
+                    }
+                    prefs.edit().putString("processed_ids", idsSnapshot).apply()
                 }
             }
         }
@@ -160,6 +170,8 @@ class BotForegroundService : Service() {
 
         val prefs = getSharedPreferences("tiktok_mp3_state", MODE_PRIVATE)
         committedOffset = prefs.getLong("offset", 0L)
+        processedIds.clear()
+        prefs.getString("processed_ids", "")!!.split(",").mapNotNull { it.trim().toLongOrNull() }.forEach { processedIds.add(it) }
 
         pollJob = scope.launch {
             runCatching {
@@ -189,6 +201,8 @@ class BotForegroundService : Service() {
                     for (i in 0 until arr.length()) {
                         val upd = arr.getJSONObject(i)
                         val updId = upd.optLong("update_id")
+                        val already = processedIds.contains(updId) || synchronized(offsetLock) { inflightUpdateIds.contains(updId) }
+                        if (already) continue
                         if (updId + 1 > fetchOffset) {
                             fetchOffset = updId + 1
                         }

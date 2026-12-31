@@ -9,6 +9,7 @@ data class BotConfig(
     val saveTreeUri: String = "",
     val autoStart: Boolean = false,
     val queueMode: Boolean = true,
+    val autoProcess: Boolean = false,
     val accessMode: AccessMode = AccessMode.ALL,
     val accessList: String = "",
     val recognizeTracks: Boolean = true,
@@ -51,6 +52,7 @@ data class BotConfig(
                 saveTreeUri = sp.getString("saveTreeUri", "") ?: "",
                 autoStart = sp.getBoolean("autoStart", false),
                 queueMode = sp.getBoolean("queueMode", true),
+                autoProcess = sp.getBoolean("autoProcess", false),
                 accessMode = mode,
                 accessList = sp.getString("accessList", "") ?: "",
                 recognizeTracks = sp.getBoolean("recognizeTracks", true),
@@ -70,6 +72,7 @@ data class BotConfig(
                 .putString("saveTreeUri", cfg.saveTreeUri)
                 .putBoolean("autoStart", cfg.autoStart)
                 .putBoolean("queueMode", cfg.queueMode)
+                .putBoolean("autoProcess", cfg.autoProcess)
                 .putString("accessMode", cfg.accessMode.name)
                 .putString("accessList", cfg.accessList.trim())
                 .putBoolean("recognizeTracks", cfg.recognizeTracks)

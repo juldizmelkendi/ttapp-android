@@ -34,6 +34,7 @@ class QueueAdapter(
     private val onOpenFile: (QueueItem) -> Unit,
     private val onOpenTelegram: (QueueItem) -> Unit,
     private val onRemove: (QueueItem) -> Unit,
+    private val onFullRetry: (QueueItem) -> Unit,
 ) : ListAdapter<QueueItem, QueueAdapter.VH>(DIFF) {
 
     private val coverCache = object : LruCache<String, Bitmap>(48) {}
@@ -59,7 +60,10 @@ class QueueAdapter(
         if (item.durationSec > 0) {
             val m = item.durationSec / 60
             val s = item.durationSec % 60
-            holder.duration.text = "%d:%02d".format(m, s)
+            val base = "%d:%02d".format(m, s)
+            holder.duration.text = if (item.officialDurationSec > item.durationSec + 18) {
+                "$base / %d:%02d".format(item.officialDurationSec / 60, item.officialDurationSec % 60)
+            } else base
             holder.duration.visibility = View.VISIBLE
         } else {
             holder.duration.visibility = View.GONE
@@ -151,6 +155,8 @@ class QueueAdapter(
         holder.openFileBtn.setOnClickListener { onOpenFile(item) }
         holder.pullPcBtn.visibility = if (peerOnline && item.sha256.length == 64 && !localExists) View.VISIBLE else View.GONE
         holder.pullPcBtn.setOnClickListener { onPullFromPc(item) }
+        holder.fullRetryBtn.visibility = if (item.recognized && (item.fullTrackStatus == "not_found" || item.fullTrackStatus == "failed")) View.VISIBLE else View.GONE
+        holder.fullRetryBtn.setOnClickListener { onFullRetry(item) }
         holder.tgLinkBtn.visibility = if (item.sentMessageId > 0L) View.VISIBLE else View.GONE
         holder.tgLinkBtn.setOnClickListener { onOpenTelegram(item) }
 
@@ -214,6 +220,7 @@ class QueueAdapter(
         val previewBtn: AppCompatButton = v.findViewById(R.id.qPreviewBtn)
         val downloadBtn: AppCompatButton = v.findViewById(R.id.qDownloadBtn)
         val removeBtn: AppCompatButton = v.findViewById(R.id.qRemoveBtn)
+        val fullRetryBtn: AppCompatButton = v.findViewById(R.id.qFullRetryBtn)
 
         init {
             UiFeedback.applyPressEffect(previewBtn)
@@ -222,6 +229,7 @@ class QueueAdapter(
             UiFeedback.applyPressEffect(pullPcBtn)
             UiFeedback.applyPressEffect(tgLinkBtn)
             UiFeedback.applyPressEffect(removeBtn)
+        UiFeedback.applyPressEffect(fullRetryBtn)
         }
     }
 

@@ -552,9 +552,12 @@ class BotEngine(private val ctx: Context) {
     private fun sendOrUpdateQueueSummary(cfg: BotConfig, chatId: String, replyToMsgId: Long) {
         val pending = QueueStore.pendingForChat(chatId)
         if (pending.isEmpty()) return
-        val latest = pending.first()
-        val dur = if (latest.durationSec > 0) " (${latest.durationSec / 60}:%02d)".format(latest.durationSec % 60) else ""
-        val text = "📥 В очереди: ${pending.size}\nПоследний: ${latest.artist} — ${latest.title}$dur\n\nНажми кнопку ниже или открой вкладку «Очередь» в приложении:"
+        val preview = pending.take(5).mapIndexed { idx, it ->
+            val d = if (it.durationSec > 0) " (${it.durationSec / 60}:%02d)".format(it.durationSec % 60) else ""
+            "${idx + 1}. ${it.artist} — ${it.title}$d"
+        }.joinToString("\n")
+        val more = if (pending.size > 5) "\n…и ещё ${pending.size - 5}" else ""
+        val text = "📥 В очереди треков: ${pending.size}\n\n$preview$more\n\nНажми кнопку ниже или открой вкладку «Очередь» в приложении:"
         val kb = buildQueueKeyboard(pending.size)
 
         val oldId = summaryPrefs.getLong(chatId, 0L)
@@ -634,6 +637,36 @@ class BotEngine(private val ctx: Context) {
             ?: "TikTok"
         val duration = data.optInt("duration", musicInfo?.optInt("duration", 0) ?: 0)
 
+        val norm = url.substringBefore('?').trimEnd('/').lowercase()
+        val existing = QueueStore.snapshotAll(ctx).firstOrNull { it.deletedAtMs == 0L && it.normUrl == norm }
+        if (existing != null) {
+            BotState.log("[#$jobId] Уже в очереди: ${existing.artist} — ${existing.title}")
+            return existing
+        }
+
+        var recTitle = title.trim()
+        var recArtist = artist.trim()
+        var recAlbum = ""
+        var recCover = coverUrl
+        var recognized = false
+        var officialSec = 0
+        if (BotConfig.load(ctx).recognizeTracks && audioUrl.isNotBlank() && ShazamNative.isAvailable()) {
+            BotState.setActivity("Определяю трек (#$jobId)...")
+            val prefix = runCatching { downloadPrefixBytes(audioUrl, 1_800_000) }.getOrNull()
+            if (prefix != null && prefix.isNotEmpty()) {
+                val rec = runCatching { recognizeWithShazamNative(prefix, jobId) }.getOrNull()
+                if (rec != null && rec.title.isNotBlank() && !isLikelyGenericMatch(rec.artist, rec.title)) {
+                    recTitle = rec.title
+                    recArtist = rec.artist.ifBlank { recArtist }
+                    recAlbum = rec.album
+                    if (rec.coverUrl.isNotBlank()) recCover = rec.coverUrl
+                    recognized = true
+                    officialSec = runCatching { fetchOfficialDurationSec(recArtist, recTitle) }.getOrDefault(0)
+                    BotState.log("[#$jobId] Распознано при сканировании: $recArtist — $recTitle")
+                }
+            }
+        }
+
         val item = QueueItem(
             id = UUID.randomUUID().toString(),
             jobId = jobId,
@@ -641,13 +674,17 @@ class BotEngine(private val ctx: Context) {
             userId = userId,
             messageId = msgId,
             tiktokUrl = url,
-            title = title.trim(),
-            artist = artist.trim(),
+            normUrl = norm,
+            title = recTitle,
+            artist = recArtist,
+            album = recAlbum,
             durationSec = duration,
-            coverUrl = coverUrl,
+            coverUrl = recCover,
             audioUrl = audioUrl,
             videoUrl = videoUrl,
             status = QueueStatus.QUEUED,
+            recognized = recognized,
+            officialDurationSec = officialSec,
         )
         QueueStore.add(ctx, item)
         BotState.log("[#$jobId] Добавлено в очередь: ${item.artist} — ${item.title}")
@@ -664,6 +701,81 @@ class BotEngine(private val ctx: Context) {
         val updated = item.copy(audioUrl = audioUrl, videoUrl = videoUrl, coverUrl = coverUrl)
         QueueStore.update(ctx, item.id) { updated }
         return updated
+    }
+
+    /** Shared full-track stage: hand off to PC when online, otherwise search+download locally. Returns a caption note. */
+    private fun fullTrackStage(cfg: BotConfig, item: QueueItem, artist: String, title: String, officialSec: Int, jobId: String, fileName: String): String {
+        if (!cfg.findFullTrack || artist.isBlank() || title.isBlank()) return ""
+        if (LanSyncClient.peerOnline.value) {
+            QueueStore.update(ctx, item.id) {
+                it.copy(fullTrackStatus = "pending", officialDurationSec = officialSec, fullTrackNote = "Задача передана ПК")
+            }
+            BotState.log("[#$jobId] Полная версия: задача передана ПК")
+            return "💿 Полная версия: задача передана ПК"
+        }
+        BotState.setActivity("Ищу полную версию (#$jobId)...")
+        val full = runCatching {
+            FullTrackFinder.findAndDownload(ctx, artist, title, officialSec, jobId)
+        }.onFailure { e ->
+            BotState.log("[#$jobId] Full поиск сбой: ${e.message}")
+        }.getOrNull()
+        return if (full != null) {
+            val fullUri = saveFileCopyToFolder(cfg.saveTreeUri, "Full - $fileName", full.file, jobId)
+            if (fullUri.isNotBlank()) full.file.delete()
+            QueueStore.update(ctx, item.id) {
+                it.copy(
+                    fullTrackStatus = "done",
+                    fullTrackSource = full.source,
+                    fullTrackSha256 = full.sha256,
+                    fullTrackPath = if (fullUri.isNotBlank()) fullUri else full.file.absolutePath,
+                    fullTrackDurationSec = full.durationSec,
+                    officialDurationSec = officialSec,
+                    fullTrackNote = "",
+                )
+            }
+            BotState.log("[#$jobId] Полная версия сохранена (${full.source}): ${full.durationSec}с")
+            "💿 Полная версия сохранена (${full.source})"
+        } else {
+            QueueStore.update(ctx, item.id) {
+                it.copy(fullTrackStatus = "not_found", officialDurationSec = officialSec, fullTrackNote = "Полная версия не найдена")
+            }
+            BotState.log("[#$jobId] Полная версия не найдена")
+            "💿 Полная версия не найдена"
+        }
+    }
+
+    /** v1.2: retry full-track search for a recognized item (UI button). */
+    fun retryFullTrack(item: QueueItem) {
+        if (item.artist.isBlank() || item.title.isBlank()) {
+            BotState.log("Full: нет названия трека для поиска")
+            return
+        }
+        val cfg = BotConfig.load(ctx)
+        val officialSec = if (item.officialDurationSec > 0) item.officialDurationSec
+            else runCatching { fetchOfficialDurationSec(item.artist, item.title) }.getOrDefault(0)
+        val note = fullTrackStage(cfg, item, item.artist, item.title, officialSec, item.jobId, safeFileName(item.artist, item.title))
+        BotState.log("[#${item.jobId}] Full retry: $note")
+    }
+
+    /** v1.2: stream only the first [maxBytes] of a remote audio file (for scan-time recognition). */
+    private fun downloadPrefixBytes(url: String, maxBytes: Int): ByteArray? {
+        val req = Request.Builder().url(url).header("User-Agent", "Mozilla/5.0").get().build()
+        client.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) return null
+            val body = resp.body ?: return null
+            val out = java.io.ByteArrayOutputStream()
+            body.byteStream().use { input ->
+                val buf = ByteArray(64 * 1024)
+                var total = 0
+                while (total < maxBytes) {
+                    val n = input.read(buf, 0, minOf(buf.size, maxBytes - total))
+                    if (n <= 0) break
+                    out.write(buf, 0, n)
+                    total += n
+                }
+            }
+            return out.toByteArray()
+        }
     }
 
     fun processQueueItem(cfg: BotConfig, item: QueueItem, sendToTelegram: Boolean = true) {
@@ -697,7 +809,7 @@ class BotEngine(private val ctx: Context) {
                 var fullTrackNote = ""
                 var officialSec = 0
 
-                if (cfg.recognizeTracks) {
+                if (cfg.recognizeTracks && !fresh.recognized) {
                     BotState.setActivity("Определяю трек (#$jobId)...")
                     // Multi-window sampling: start at 30% (hook/chorus), fallback to 0% (beginning)
                     val midSample = readSampleWindow(tmpAudioFile, 1_800_000, 0.30)
@@ -769,53 +881,17 @@ class BotEngine(private val ctx: Context) {
                             BotState.log("[#$jobId] $fragmentNote")
                         }
 
-                        if (cfg.findFullTrack) {
-                            if (LanSyncClient.peerOnline.value) {
-                                QueueStore.update(ctx, item.id) {
-                                    it.copy(
-                                        fullTrackStatus = "pending",
-                                        officialDurationSec = officialSec,
-                                        fullTrackNote = "Задача передана ПК",
-                                    )
-                                }
-                                fullTrackNote = "💿 Полная версия: задача передана ПК"
-                                BotState.log("[#$jobId] Полная версия: задача передана ПК")
-                            } else {
-                                BotState.setActivity("Ищу полную версию (#$jobId)...")
-                                val full = runCatching {
-                                    FullTrackFinder.findAndDownload(ctx, artist, title, officialSec, jobId)
-                                }.onFailure { e ->
-                                    BotState.log("[#$jobId] Full поиск сбой: ${e.message}")
-                                }.getOrNull()
-                                if (full != null) {
-                                    val fullUri = saveFileCopyToFolder(cfg.saveTreeUri, "Full - $fileName", full.file, jobId)
-                                    if (fullUri.isNotBlank()) full.file.delete()
-                                    QueueStore.update(ctx, item.id) {
-                                        it.copy(
-                                            fullTrackStatus = "done",
-                                            fullTrackSource = full.source,
-                                            fullTrackSha256 = full.sha256,
-                                            fullTrackPath = if (fullUri.isNotBlank()) fullUri else full.file.absolutePath,
-                                            fullTrackDurationSec = full.durationSec,
-                                            officialDurationSec = officialSec,
-                                            fullTrackNote = "",
-                                        )
-                                    }
-                                    fullTrackNote = "💿 Полная версия сохранена (${full.source})"
-                                    BotState.log("[#$jobId] Полная версия сохранена (${full.source}): ${full.durationSec}с")
-                                } else {
-                                    QueueStore.update(ctx, item.id) {
-                                        it.copy(
-                                            fullTrackStatus = "not_found",
-                                            officialDurationSec = officialSec,
-                                            fullTrackNote = "Полная версия не найдена",
-                                        )
-                                    }
-                                    BotState.log("[#$jobId] Полная версия не найдена")
-                                }
-                            }
-                        }
+                        fullTrackNote = fullTrackStage(cfg, item, artist, title, officialSec, jobId, fileName)
                     }
+                }
+
+                if (cfg.recognizeTracks && fresh.recognized) {
+                    officialSec = fresh.officialDurationSec
+                    if (fresh.durationSec > 0 && officialSec > 0 && officialSec - fresh.durationSec >= 18) {
+                        fragmentNote = "⏱ Фрагмент TikTok (${fmtDur(fresh.durationSec)} из ${fmtDur(officialSec)})"
+                    }
+                    markup = buildButtons(TrackRecognition(source = "scan", title = title, artist = artist, album = album, coverUrl = coverUrl))
+                    fullTrackNote = fullTrackStage(cfg, item, artist, title, officialSec, jobId, fileName)
                 }
 
                 if (cfg.saveTreeUri.isNotBlank()) {
@@ -1034,7 +1110,7 @@ class BotEngine(private val ctx: Context) {
                 try {
                     val item = scanToQueue(url, chatId, userId, msgId)
                     addedCount++
-                    if (!cfg.queueMode) {
+                    if (!cfg.queueMode || cfg.autoProcess) {
                         processQueueItem(cfg, item, sendToTelegram = true)
                     }
                 } catch (err: Throwable) {

@@ -48,6 +48,7 @@ data class QueueItem(
     val fullTrackPath: String = "",
     val fullTrackDurationSec: Int = 0,
     val fullTrackNote: String = "",
+    val recognized: Boolean = false,
 ) {
     fun toJson(): JSONObject = JSONObject()
         .put("id", id)
@@ -82,6 +83,7 @@ data class QueueItem(
         .put("fullTrackPath", fullTrackPath)
         .put("fullTrackDurationSec", fullTrackDurationSec)
         .put("fullTrackNote", fullTrackNote)
+        .put("recognized", recognized)
 
     companion object {
         fun fromJson(o: JSONObject): QueueItem {
@@ -121,6 +123,7 @@ data class QueueItem(
                 fullTrackPath = o.optString("fullTrackPath", ""),
                 fullTrackDurationSec = o.optInt("fullTrackDurationSec", 0),
                 fullTrackNote = o.optString("fullTrackNote", ""),
+                recognized = o.optBoolean("recognized", false),
             )
         }
     }

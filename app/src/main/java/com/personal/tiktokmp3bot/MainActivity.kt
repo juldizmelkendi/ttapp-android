@@ -215,6 +215,7 @@ class MainActivity : AppCompatActivity() {
         }
         b.autoStartCheck.setOnCheckedChangeListener { _, _ -> saveConfig() }
         b.queueModeCheck.setOnCheckedChangeListener { _, _ -> saveConfig() }
+        b.autoProcessCheck.setOnCheckedChangeListener { _, _ -> saveConfig() }
         // Phase 1 LAN Sync controls
         val savedPeer = LanSyncClient.loadPeer(this)
         if (savedPeer.isConfigured) {
@@ -505,6 +506,7 @@ class MainActivity : AppCompatActivity() {
             onOpenFile = { item -> openAudioFileSafely(item) },
             onOpenTelegram = { item -> openTelegramForItem(item) },
             onRemove = { item -> QueueStore.remove(applicationContext, item.id) },
+            onFullRetry = { item -> lifecycleScope.launch(Dispatchers.IO) { engine.retryFullTrack(item) } },
         )
         b.queueRecycler.layoutManager = LinearLayoutManager(this)
         b.queueRecycler.adapter = queueAdapter
@@ -1012,6 +1014,7 @@ class MainActivity : AppCompatActivity() {
         }
         b.autoStartCheck.isChecked = cfg.autoStart
         b.queueModeCheck.isChecked = cfg.queueMode
+        b.autoProcessCheck.isChecked = cfg.autoProcess
         b.recognizeCheck.isChecked = cfg.recognizeTracks
         b.fullTrackCheck.isChecked = cfg.findFullTrack
         b.auddTokenInput.setText(cfg.auddToken)
@@ -1038,6 +1041,7 @@ class MainActivity : AppCompatActivity() {
                 saveTreeUri = if (uriText == "Папка не выбрана" || uriText.startsWith("📁 ")) BotConfig.load(applicationContext).saveTreeUri else uriText,
                 autoStart = b.autoStartCheck.isChecked,
                 queueMode = b.queueModeCheck.isChecked,
+                autoProcess = b.autoProcessCheck.isChecked,
                 accessMode = mode,
                 accessList = b.accessListInput.text.toString(),
                 recognizeTracks = b.recognizeCheck.isChecked,
