@@ -37,37 +37,40 @@ data class BotConfig(
     companion object {
         private const val PREFS = "tiktok_mp3_bot_prefs"
         // DevSecOps note: for public repos, move this into GitHub Actions Secrets -> BuildConfig
-        const val DEFAULT_AUDD_TOKEN = "04dffa0944b137cd6a224b94947a1d20"
+        val DEFAULT_AUDD_TOKEN: String get() = BuildConfig.AUDD_DEFAULT_TOKEN
 
         fun load(ctx: Context): BotConfig {
             val sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            val sec = SecurePrefs.get(ctx)
             val mode = runCatching {
                 AccessMode.valueOf(sp.getString("accessMode", "ALL") ?: "ALL")
             }.getOrDefault(AccessMode.ALL)
             return BotConfig(
-                botToken = sp.getString("botToken", "") ?: "",
+                botToken = sec.getString("botToken", "") ?: "",
                 saveTreeUri = sp.getString("saveTreeUri", "") ?: "",
                 autoStart = sp.getBoolean("autoStart", false),
                 queueMode = sp.getBoolean("queueMode", true),
                 accessMode = mode,
                 accessList = sp.getString("accessList", "") ?: "",
                 recognizeTracks = sp.getBoolean("recognizeTracks", true),
-                auddToken = sp.getString("auddToken", "")?.ifBlank { DEFAULT_AUDD_TOKEN } ?: DEFAULT_AUDD_TOKEN,
+                auddToken = sec.getString("auddToken", "")?.ifBlank { DEFAULT_AUDD_TOKEN } ?: DEFAULT_AUDD_TOKEN,
                 replyStatus = sp.getBoolean("replyStatus", true),
                 updateRepo = sp.getString("updateRepo", "") ?: "",
             )
         }
 
         fun save(ctx: Context, cfg: BotConfig) {
-            ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            SecurePrefs.get(ctx).edit()
                 .putString("botToken", cfg.botToken.trim())
+                .putString("auddToken", cfg.auddToken.trim().ifBlank { DEFAULT_AUDD_TOKEN })
+                .apply()
+            ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
                 .putString("saveTreeUri", cfg.saveTreeUri)
                 .putBoolean("autoStart", cfg.autoStart)
                 .putBoolean("queueMode", cfg.queueMode)
                 .putString("accessMode", cfg.accessMode.name)
                 .putString("accessList", cfg.accessList.trim())
                 .putBoolean("recognizeTracks", cfg.recognizeTracks)
-                .putString("auddToken", cfg.auddToken.trim().ifBlank { DEFAULT_AUDD_TOKEN })
                 .putBoolean("replyStatus", cfg.replyStatus)
                 .putString("updateRepo", cfg.updateRepo.trim())
                 .apply()

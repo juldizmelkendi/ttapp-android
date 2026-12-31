@@ -51,6 +51,8 @@ jobs:
           gradle-version: 8.9
 
       - name: Build Debug APK
+        env:
+          AUDD_DEFAULT_TOKEN: ${{ secrets.AUDD_DEFAULT_TOKEN }}
         run: gradle assembleDebug --no-daemon
 
       - name: Upload APK artifact

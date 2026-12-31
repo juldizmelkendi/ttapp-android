@@ -47,22 +47,34 @@ object LanSyncClient {
     val peerBotRunning = MutableStateFlow(false)
     val statusText = MutableStateFlow("Не подключён")
 
+    fun isPrivateLanHost(host: String): Boolean {
+        val h = host.trim()
+        if (h == "127.0.0.1" || h == "localhost") return true
+        val parts = h.split(".")
+        if (parts.size != 4) return false
+        val nums = parts.map { it.toIntOrNull() ?: return false }
+        if (nums.any { it !in 0..255 }) return false
+        val (a, b) = nums[0] to nums[1]
+        return a == 10 || (a == 192 && b == 168) || (a == 172 && b in 16..31)
+    }
+
     fun loadPeer(ctx: Context): LanPeer {
         val sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val sec = SecurePrefs.get(ctx)
         return LanPeer(
             host = sp.getString("host", "") ?: "",
             port = sp.getInt("port", 17845),
-            token = sp.getString("token", "") ?: "",
+            token = sec.getString("lanToken", "") ?: "",
             name = sp.getString("name", "") ?: "",
             deviceId = sp.getString("deviceId", "") ?: "",
         )
     }
 
     fun savePeer(ctx: Context, peer: LanPeer) {
+        SecurePrefs.get(ctx).edit().putString("lanToken", peer.token.trim()).apply()
         ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
             .putString("host", peer.host.trim())
             .putInt("port", peer.port)
-            .putString("token", peer.token.trim())
             .putString("name", peer.name.trim())
             .putString("deviceId", peer.deviceId.trim())
             .apply()
@@ -87,7 +99,7 @@ object LanSyncClient {
         val token = uri.getQueryParameter("token")?.trim().orEmpty()
         val name = uri.getQueryParameter("name")?.trim().orEmpty().ifBlank { "Windows PC" }
         val deviceId = uri.getQueryParameter("id")?.trim().orEmpty()
-        if (host.isBlank() || token.isBlank() || port !in 1..65535) return null
+        if (host.isBlank() || token.isBlank() || port !in 1..65535 || !isPrivateLanHost(host)) return null
         return LanPeer(host = host, port = port, token = token, name = name, deviceId = deviceId)
     }
 
