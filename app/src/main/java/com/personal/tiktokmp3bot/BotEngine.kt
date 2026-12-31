@@ -99,6 +99,79 @@ class BotEngine(private val ctx: Context) {
         }
     }
 
+    /** Reads a slice starting around [offsetFraction] of the file, aligned to an MP3 frame sync header. */
+    private fun readSampleWindow(file: File, maxBytes: Int, offsetFraction: Double): ByteArray {
+        val fileLen = file.length()
+        if (fileLen <= 0L) return ByteArray(0)
+        if (offsetFraction <= 0.0 || fileLen <= maxBytes.toLong() + 8192L) {
+            return readPrefixBytes(file, maxBytes)
+        }
+        val startTarget = (fileLen * offsetFraction.coerceIn(0.0, 0.7)).toLong()
+            .coerceAtMost((fileLen - maxBytes.toLong()).coerceAtLeast(0L))
+        FileInputStream(file).use { input ->
+            var skipped = 0L
+            while (skipped < startTarget) {
+                val n = input.skip(startTarget - skipped)
+                if (n <= 0L) break
+                skipped += n
+            }
+            val readLen = (fileLen - skipped).coerceAtMost(maxBytes.toLong()).toInt()
+            val raw = ByteArray(readLen)
+            var off = 0
+            while (off < readLen) {
+                val n = input.read(raw, off, readLen - off)
+                if (n <= 0) break
+                off += n
+            }
+            val data = if (off == readLen) raw else raw.copyOf(off)
+            // Align to nearest MP3 frame sync (0xFF followed by 0xE0..0xFF) within first 4 KB
+            val scanLimit = (data.size - 1).coerceAtMost(4096)
+            for (i in 0 until scanLimit) {
+                if ((data[i].toInt() and 0xFF) == 0xFF && (data[i + 1].toInt() and 0xE0) == 0xE0) {
+                    return if (i == 0) data else data.copyOfRange(i, data.size)
+                }
+            }
+            return data
+        }
+    }
+
+    private fun isLikelyGenericMatch(artist: String, title: String): Boolean {
+        val combined = "$artist $title".lowercase()
+        val keywords = listOf(
+            "sleep music", "музыка для сна", "для сна", "white noise", "белый шум",
+            "brown noise", "pink noise", "rain sounds", "звуки дождя", "relaxing rain",
+            "deep sleep", "meditation music", "звуки природы", "nature sounds",
+            "study music", "focus music", "spa music"
+        )
+        return keywords.any { combined.contains(it) }
+    }
+
+    private fun fetchOfficialDurationSec(artist: String, title: String): Int {
+        val query = "$artist $title".trim()
+        if (query.isBlank() || title.equals("TikTok Audio", ignoreCase = true)) return 0
+        return runCatching {
+            val encoded = URLEncoder.encode(query, "UTF-8")
+            val url = "https://itunes.apple.com/search?term=$encoded&media=music&limit=1"
+            val req = Request.Builder()
+                .url(url)
+                .header("User-Agent", "TikTokMp3Bot-Android")
+                .build()
+            http.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return 0
+                val body = resp.body?.string().orEmpty()
+                val arr = JSONObject(body).optJSONArray("results") ?: return 0
+                if (arr.length() == 0) return 0
+                val ms = arr.getJSONObject(0).optLong("trackTimeMillis", 0L)
+                (ms / 1000L).toInt().coerceAtLeast(0)
+            }
+        }.getOrDefault(0)
+    }
+
+    private fun fmtDur(sec: Int): String {
+        if (sec <= 0) return ""
+        return "%d:%02d".format(sec / 60, sec % 60)
+    }
+
     private fun saveFileCopyToFolder(treeUriStr: String, fileName: String, audioFile: File, jobId: String): String {
         if (treeUriStr.isBlank()) return ""
         runCatching {
@@ -619,20 +692,64 @@ class BotEngine(private val ctx: Context) {
             try {
                 var fileName = safeFileName(artist, title)
 
+                var altMatchNote = ""
+                var fragmentNote = ""
+
                 if (cfg.recognizeTracks) {
                     BotState.setActivity("Определяю трек (#$jobId)...")
-                    val sampleBytes = readPrefixBytes(tmpAudioFile, 1_800_000)
-                    val shazamRec = runCatching {
-                        recognizeWithShazamNative(sampleBytes, jobId)
+                    // Multi-window sampling: start at 30% (hook/chorus), fallback to 0% (beginning)
+                    val midSample = readSampleWindow(tmpAudioFile, 1_800_000, 0.30)
+                    val headSample = readPrefixBytes(tmpAudioFile, 1_800_000)
+
+                    var shazamRec = runCatching {
+                        recognizeWithShazamNative(midSample, jobId)
                     }.onFailure { e ->
-                        BotState.log("[#$jobId] Shazam сбой, пробую AudD: ${e.message}")
+                        BotState.log("[#$jobId] Shazam (середина) сбой: ${e.message}")
                     }.getOrNull()
 
-                    val rec = shazamRec ?: runCatching {
-                        recognizeWithAudd(sampleBytes, fileName, cfg.auddToken, jobId)
-                    }.onFailure { e ->
-                        BotState.log("[#$jobId] Ошибка распознавания AudD: ${e.message}")
-                    }.getOrNull()
+                    if (shazamRec == null && tmpAudioFile.length() > 1_800_000L) {
+                        shazamRec = runCatching {
+                            recognizeWithShazamNative(headSample, jobId)
+                        }.onFailure { e ->
+                            BotState.log("[#$jobId] Shazam (начало) сбой: ${e.message}")
+                        }.getOrNull()
+                    }
+
+                    val shazamLooksGeneric = shazamRec != null && isLikelyGenericMatch(shazamRec.artist, shazamRec.title)
+                    var auddRec: TrackRecognition? = null
+                    if (shazamRec == null || shazamLooksGeneric) {
+                        if (shazamLooksGeneric) {
+                            BotState.log("[#$jobId] Shazam дал подозрительный тег (${shazamRec?.title}), перепроверяю AudD...")
+                        }
+                        auddRec = runCatching {
+                            recognizeWithAudd(midSample, fileName, cfg.auddToken, jobId)
+                        }.onFailure { e ->
+                            BotState.log("[#$jobId] AudD (середина) ошибка: ${e.message}")
+                        }.getOrNull()
+                        if (auddRec == null && tmpAudioFile.length() > 1_800_000L) {
+                            auddRec = runCatching {
+                                recognizeWithAudd(headSample, fileName, cfg.auddToken, jobId)
+                            }.onFailure { e ->
+                                BotState.log("[#$jobId] AudD (начало) ошибка: ${e.message}")
+                            }.getOrNull()
+                        }
+                    }
+
+                    val auddLooksGeneric = auddRec != null && isLikelyGenericMatch(auddRec.artist, auddRec.title)
+                    val rec = when {
+                        shazamRec != null && !shazamLooksGeneric -> shazamRec
+                        auddRec != null && !auddLooksGeneric -> auddRec
+                        else -> shazamRec ?: auddRec
+                    }
+
+                    if (shazamRec != null && auddRec != null &&
+                        !shazamRec.title.equals(auddRec.title, ignoreCase = true)
+                    ) {
+                        val other = if (rec === shazamRec) auddRec else shazamRec
+                        if (!isLikelyGenericMatch(other.artist, other.title)) {
+                            altMatchNote = "Также похоже на (${other.source}): ${other.artist} — ${other.title}"
+                        }
+                    }
 
                     if (rec != null && rec.title.isNotBlank()) {
                         title = rec.title
@@ -643,6 +760,12 @@ class BotEngine(private val ctx: Context) {
                         markup = buildButtons(rec)
                         BotState.recordRecognized(ctx)
                         BotState.log("[#$jobId] Распознано (${rec.source}): $artist — $title")
+
+                        val officialSec = fetchOfficialDurationSec(artist, title)
+                        if (fresh.durationSec > 0 && officialSec > 0 && officialSec - fresh.durationSec >= 18) {
+                            fragmentNote = "⏱ Фрагмент TikTok (${fmtDur(fresh.durationSec)} из ${fmtDur(officialSec)})"
+                            BotState.log("[#$jobId] $fragmentNote")
+                        }
                     }
                 }
 
@@ -658,6 +781,8 @@ class BotEngine(private val ctx: Context) {
                     val caption = buildString {
                         append("🎵 ").append(artist).append(" — ").append(title)
                         if (album.isNotBlank()) append("\n💿 Альбом: ").append(album)
+                        if (fragmentNote.isNotBlank()) append("\n").append(fragmentNote)
+                        if (altMatchNote.isNotBlank()) append("\n").append(altMatchNote)
                         append("\n🔗 ").append(fresh.tiktokUrl)
                         if (markup != null) append("\n\nПолная версия на площадках 👇")
                     }
