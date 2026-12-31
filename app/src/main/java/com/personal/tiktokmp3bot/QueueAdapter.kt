@@ -129,7 +129,23 @@ class QueueAdapter(
                 holder.locationBadge.setTextColor(ContextCompat.getColor(ctx, R.color.status_online))
                 holder.locationBadge.visibility = View.VISIBLE
             }
-            else -> holder.locationBadge.visibility = View.GONE
+            else -> {
+                holder.locationBadge.text = ""
+                holder.locationBadge.visibility = View.GONE
+            }
+        }
+        val fullSuffix = when (item.fullTrackStatus) {
+            "done" -> " • Full✓"
+            "pending", "searching" -> " • Full…"
+            "not_found", "failed" -> " • Full✗"
+            else -> ""
+        }
+        if (fullSuffix.isNotEmpty()) {
+            holder.locationBadge.text = (holder.locationBadge.text.toString() + fullSuffix).trim()
+            holder.locationBadge.visibility = View.VISIBLE
+            holder.locationBadge.setTextColor(
+                ContextCompat.getColor(ctx, if (item.fullTrackStatus == "done") R.color.status_online else R.color.text_secondary)
+            )
         }
         holder.openFileBtn.visibility = if (localExists) View.VISIBLE else View.GONE
         holder.openFileBtn.setOnClickListener { onOpenFile(item) }

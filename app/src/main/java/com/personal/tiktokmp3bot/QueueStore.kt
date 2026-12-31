@@ -40,6 +40,14 @@ data class QueueItem(
     val downloadedAtMs: Long = 0L,
     val fileUri: String = "",
     val sentMessageId: Long = 0L,
+    // v1.1 Full-track pipeline (camelCase parity with Windows full_track.rs)
+    val officialDurationSec: Int = 0,
+    val fullTrackStatus: String = "",
+    val fullTrackSource: String = "",
+    val fullTrackSha256: String = "",
+    val fullTrackPath: String = "",
+    val fullTrackDurationSec: Int = 0,
+    val fullTrackNote: String = "",
 ) {
     fun toJson(): JSONObject = JSONObject()
         .put("id", id)
@@ -67,6 +75,13 @@ data class QueueItem(
         .put("downloadedAtMs", downloadedAtMs)
         .put("fileUri", fileUri)
         .put("sentMessageId", sentMessageId)
+        .put("officialDurationSec", officialDurationSec)
+        .put("fullTrackStatus", fullTrackStatus)
+        .put("fullTrackSource", fullTrackSource)
+        .put("fullTrackSha256", fullTrackSha256)
+        .put("fullTrackPath", fullTrackPath)
+        .put("fullTrackDurationSec", fullTrackDurationSec)
+        .put("fullTrackNote", fullTrackNote)
 
     companion object {
         fun fromJson(o: JSONObject): QueueItem {
@@ -99,6 +114,13 @@ data class QueueItem(
                 downloadedAtMs = o.optLong("downloadedAtMs", 0L),
                 fileUri = o.optString("fileUri", ""),
                 sentMessageId = o.optLong("sentMessageId", 0L),
+                officialDurationSec = o.optInt("officialDurationSec", 0),
+                fullTrackStatus = o.optString("fullTrackStatus", ""),
+                fullTrackSource = o.optString("fullTrackSource", ""),
+                fullTrackSha256 = o.optString("fullTrackSha256", ""),
+                fullTrackPath = o.optString("fullTrackPath", ""),
+                fullTrackDurationSec = o.optInt("fullTrackDurationSec", 0),
+                fullTrackNote = o.optString("fullTrackNote", ""),
             )
         }
     }
@@ -174,7 +196,9 @@ object QueueStore {
             ) {
                 // Keep device-local content:// URI when remote PC sends an empty fileUri
                 val keepFileUri = if (rem.fileUri.isBlank() && cur.fileUri.isNotBlank()) cur.fileUri else rem.fileUri
-                map[rem.id] = rem.copy(fileUri = keepFileUri)
+                // Same for the device-local full-track path (content:// on phone, disk path on PC)
+                val keepFullPath = if (rem.fullTrackPath.isBlank() && cur.fullTrackPath.isNotBlank()) cur.fullTrackPath else rem.fullTrackPath
+                map[rem.id] = rem.copy(fileUri = keepFileUri, fullTrackPath = keepFullPath)
                 changed++
             }
         }

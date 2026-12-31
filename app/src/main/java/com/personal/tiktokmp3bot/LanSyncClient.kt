@@ -11,6 +11,7 @@ import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.asRequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
@@ -185,6 +186,7 @@ object LanSyncClient {
                     remoteList.add(QueueItem.fromJson(remoteArr.getJSONObject(i)))
                 }
                 val changed = QueueStore.mergeFromRemote(ctx, remoteList)
+                pushLocalFullTracks(ctx)
                 val name = obj.optString("deviceName", peer.name.ifBlank { "ПК" })
                 peerOnline.value = true
                 statusText.value = "Синхр. с $name (обновл.: $changed)"
@@ -207,6 +209,7 @@ object LanSyncClient {
             val payload = JSONObject()
                 .put("queueMode", cfg.queueMode)
                 .put("recognizeTracks", cfg.recognizeTracks)
+                .put("findFullTrack", cfg.findFullTrack)
                 .put("replyStatus", cfg.replyStatus)
                 .put("accessMode", cfg.accessMode.name)
                 .put("accessList", cfg.accessList)
@@ -302,6 +305,67 @@ object LanSyncClient {
             }
         }
         return md.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    /** v1.1: Upload a local MP3 blob to the PC (POST /api/v1/blobs, SHA-256 verified server-side). */
+    suspend fun pushBlob(ctx: Context, file: File, sha256: String): Result<Unit> = withContext(Dispatchers.IO) {
+        val peer = loadPeer(ctx)
+        if (!peer.isConfigured) return@withContext Result.failure(IllegalStateException("ПК не подключён"))
+        runCatching {
+            val req = Request.Builder()
+                .url("${baseUrl(peer)}/api/v1/blobs")
+                .header("X-Sync-Token", peer.token)
+                .header("X-Blob-Sha256", sha256.lowercase())
+                .header("X-Blob-Name", file.name)
+                .post(file.asRequestBody("audio/mpeg".toMediaType()))
+                .build()
+            http.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) throw IllegalStateException("HTTP ${resp.code}")
+            }
+            BotState.log("LAN Sync: MP3 отправлен на ПК (${file.name})")
+        }
+    }
+
+    /** After queue sync: push up to 2 locally-downloaded full tracks that the PC does not have yet. */
+    private suspend fun pushLocalFullTracks(ctx: Context) {
+        runCatching {
+            val localFull = QueueStore.snapshotAll(ctx).filter {
+                it.deletedAtMs == 0L && it.fullTrackStatus == "done" &&
+                    it.fullTrackSha256.length == 64 && it.fullTrackPath.isNotBlank()
+            }
+            if (localFull.isEmpty()) return
+            val remoteHashes = listRemoteBlobs(ctx).getOrDefault(emptyList())
+                .map { it.sha256.lowercase() }.toSet()
+            var pushed = 0
+            for (item in localFull) {
+                if (pushed >= 2) break
+                if (item.fullTrackSha256.lowercase() in remoteHashes) continue
+                val file = resolveLocalFile(ctx, item.fullTrackPath) ?: continue
+                val ok = pushBlob(ctx, file, item.fullTrackSha256).isSuccess
+                if (file.name.startsWith("push_")) file.delete()
+                if (ok) pushed++
+            }
+        }.onFailure {
+            BotState.log("LAN Sync: отправка MP3 на ПК не удалась: ${it.message?.take(60)}")
+        }
+    }
+
+    private fun resolveLocalFile(ctx: Context, path: String): File? {
+        return runCatching {
+            if (path.startsWith("content://")) {
+                val uri = Uri.parse(path)
+                val tmp = File(ctx.cacheDir, "push_${System.currentTimeMillis()}.mp3")
+                val opened = ctx.contentResolver.openInputStream(uri) ?: return null
+                opened.use { input ->
+                    FileOutputStream(tmp).use { output -> input.copyTo(output) }
+                }
+                tmp
+            } else {
+                val raw = if (path.startsWith("file://")) Uri.parse(path).path ?: path else path
+                val f = File(raw)
+                if (f.exists()) f else null
+            }
+        }.getOrNull()
     }
 
     suspend fun sendCommand(ctx: Context, action: String, itemId: String = ""): Result<Unit> =

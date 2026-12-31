@@ -12,6 +12,7 @@ data class BotConfig(
     val accessMode: AccessMode = AccessMode.ALL,
     val accessList: String = "",
     val recognizeTracks: Boolean = true,
+    val findFullTrack: Boolean = true,
     val auddToken: String = DEFAULT_AUDD_TOKEN,
     val replyStatus: Boolean = true,
     val updateRepo: String = "",
@@ -53,6 +54,7 @@ data class BotConfig(
                 accessMode = mode,
                 accessList = sp.getString("accessList", "") ?: "",
                 recognizeTracks = sp.getBoolean("recognizeTracks", true),
+                findFullTrack = sp.getBoolean("findFullTrack", true),
                 auddToken = sec.getString("auddToken", "")?.ifBlank { DEFAULT_AUDD_TOKEN } ?: DEFAULT_AUDD_TOKEN,
                 replyStatus = sp.getBoolean("replyStatus", true),
                 updateRepo = sp.getString("updateRepo", "") ?: "",
@@ -71,6 +73,7 @@ data class BotConfig(
                 .putString("accessMode", cfg.accessMode.name)
                 .putString("accessList", cfg.accessList.trim())
                 .putBoolean("recognizeTracks", cfg.recognizeTracks)
+                .putBoolean("findFullTrack", cfg.findFullTrack)
                 .putBoolean("replyStatus", cfg.replyStatus)
                 .putString("updateRepo", cfg.updateRepo.trim())
                 .apply()

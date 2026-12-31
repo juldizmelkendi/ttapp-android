@@ -1013,6 +1013,7 @@ class MainActivity : AppCompatActivity() {
         b.autoStartCheck.isChecked = cfg.autoStart
         b.queueModeCheck.isChecked = cfg.queueMode
         b.recognizeCheck.isChecked = cfg.recognizeTracks
+        b.fullTrackCheck.isChecked = cfg.findFullTrack
         b.auddTokenInput.setText(cfg.auddToken)
         b.accessListInput.setText(cfg.accessList)
         b.updateRepoInput.setText(cfg.updateRepo)
@@ -1040,6 +1041,7 @@ class MainActivity : AppCompatActivity() {
                 accessMode = mode,
                 accessList = b.accessListInput.text.toString(),
                 recognizeTracks = b.recognizeCheck.isChecked,
+                findFullTrack = b.fullTrackCheck.isChecked,
                 auddToken = b.auddTokenInput.text.toString(),
                 replyStatus = true,
                 updateRepo = b.updateRepoInput.text.toString(),

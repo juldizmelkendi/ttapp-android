@@ -156,7 +156,7 @@ class BotEngine(private val ctx: Context) {
                 .url(url)
                 .header("User-Agent", "TikTokMp3Bot-Android")
                 .build()
-            http.newCall(req).execute().use { resp ->
+            client.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return 0
                 val body = resp.body?.string().orEmpty()
                 val arr = JSONObject(body).optJSONArray("results") ?: return 0
@@ -694,6 +694,8 @@ class BotEngine(private val ctx: Context) {
 
                 var altMatchNote = ""
                 var fragmentNote = ""
+                var fullTrackNote = ""
+                var officialSec = 0
 
                 if (cfg.recognizeTracks) {
                     BotState.setActivity("Определяю трек (#$jobId)...")
@@ -761,10 +763,57 @@ class BotEngine(private val ctx: Context) {
                         BotState.recordRecognized(ctx)
                         BotState.log("[#$jobId] Распознано (${rec.source}): $artist — $title")
 
-                        val officialSec = fetchOfficialDurationSec(artist, title)
+                        officialSec = fetchOfficialDurationSec(artist, title)
                         if (fresh.durationSec > 0 && officialSec > 0 && officialSec - fresh.durationSec >= 18) {
                             fragmentNote = "⏱ Фрагмент TikTok (${fmtDur(fresh.durationSec)} из ${fmtDur(officialSec)})"
                             BotState.log("[#$jobId] $fragmentNote")
+                        }
+
+                        if (cfg.findFullTrack) {
+                            if (LanSyncClient.peerOnline.value) {
+                                QueueStore.update(ctx, item.id) {
+                                    it.copy(
+                                        fullTrackStatus = "pending",
+                                        officialDurationSec = officialSec,
+                                        fullTrackNote = "Задача передана ПК",
+                                    )
+                                }
+                                fullTrackNote = "💿 Полная версия: задача передана ПК"
+                                BotState.log("[#$jobId] Полная версия: задача передана ПК")
+                            } else {
+                                BotState.setActivity("Ищу полную версию (#$jobId)...")
+                                val full = runCatching {
+                                    FullTrackFinder.findAndDownload(ctx, artist, title, officialSec, jobId)
+                                }.onFailure { e ->
+                                    BotState.log("[#$jobId] Full поиск сбой: ${e.message}")
+                                }.getOrNull()
+                                if (full != null) {
+                                    val fullUri = saveFileCopyToFolder(cfg.saveTreeUri, "Full - $fileName", full.file, jobId)
+                                    if (fullUri.isNotBlank()) full.file.delete()
+                                    QueueStore.update(ctx, item.id) {
+                                        it.copy(
+                                            fullTrackStatus = "done",
+                                            fullTrackSource = full.source,
+                                            fullTrackSha256 = full.sha256,
+                                            fullTrackPath = if (fullUri.isNotBlank()) fullUri else full.file.absolutePath,
+                                            fullTrackDurationSec = full.durationSec,
+                                            officialDurationSec = officialSec,
+                                            fullTrackNote = "",
+                                        )
+                                    }
+                                    fullTrackNote = "💿 Полная версия сохранена (${full.source})"
+                                    BotState.log("[#$jobId] Полная версия сохранена (${full.source}): ${full.durationSec}с")
+                                } else {
+                                    QueueStore.update(ctx, item.id) {
+                                        it.copy(
+                                            fullTrackStatus = "not_found",
+                                            officialDurationSec = officialSec,
+                                            fullTrackNote = "Полная версия не найдена",
+                                        )
+                                    }
+                                    BotState.log("[#$jobId] Полная версия не найдена")
+                                }
+                            }
                         }
                     }
                 }
@@ -783,6 +832,7 @@ class BotEngine(private val ctx: Context) {
                         if (album.isNotBlank()) append("\n💿 Альбом: ").append(album)
                         if (fragmentNote.isNotBlank()) append("\n").append(fragmentNote)
                         if (altMatchNote.isNotBlank()) append("\n").append(altMatchNote)
+                        if (fullTrackNote.isNotBlank()) append("\n").append(fullTrackNote)
                         append("\n🔗 ").append(fresh.tiktokUrl)
                         if (markup != null) append("\n\nПолная версия на площадках 👇")
                     }
