@@ -100,10 +100,10 @@ class BotEngine(private val ctx: Context) {
     }
 
     private fun saveFileCopyToFolder(treeUriStr: String, fileName: String, audioFile: File, jobId: String): String {
-        if (treeUriStr.isBlank()) return
+        if (treeUriStr.isBlank()) return ""
         runCatching {
             val treeUri = Uri.parse(treeUriStr)
-            val dir = DocumentFile.fromTreeUri(ctx, treeUri) ?: return
+            val dir = DocumentFile.fromTreeUri(ctx, treeUri) ?: return ""
             val md = MessageDigest.getInstance("SHA-256")
             FileInputStream(audioFile).use { input ->
                 val buf = ByteArray(16 * 1024)
@@ -612,6 +612,8 @@ class BotEngine(private val ctx: Context) {
             var album = fresh.album
             var coverUrl = fresh.coverUrl
             var markup: JSONObject? = null
+            var savedFileUri = ""
+            var sentMsgId = 0L
 
             val tmpAudioFile = downloadToTempFile(fresh.audioUrl, jobId)
             try {
@@ -644,8 +646,6 @@ class BotEngine(private val ctx: Context) {
                     }
                 }
 
-                var savedFileUri = ""
-                var sentMsgId = 0L
                 if (cfg.saveTreeUri.isNotBlank()) {
                     savedFileUri = saveFileCopyToFolder(cfg.saveTreeUri, fileName, tmpAudioFile, jobId)
                 }
