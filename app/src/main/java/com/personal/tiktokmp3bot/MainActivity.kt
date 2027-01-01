@@ -853,21 +853,33 @@ class MainActivity : AppCompatActivity() {
                 .readTimeout(60, TimeUnit.SECONDS)
                 .followRedirects(true)
                 .build()
+            // v1.4.2: видео -> (при отказе) принудительное обновление ссылок -> ещё раз видео -> звук
             val local: Pair<File, Boolean>? = withContext(Dispatchers.IO) {
                 runCatching {
+                    val now = System.currentTimeMillis()
+                    var refreshed = false
                     var fresh = item
-                    val needRefresh = item.videoUrl.isBlank() || item.audioUrl.isBlank() ||
-                        System.currentTimeMillis() - item.addedAtMs > 20 * 60_000L
-                    if (needRefresh) {
-                        // v1.4.1: ошибка обновления ссылок не должна ломать превью — играем тем, что уже есть
+                    if (item.videoUrl.isBlank() || item.audioUrl.isBlank() || now - item.addedAtMs > 20 * 60_000L) {
+                        // ошибка обновления не должна ломать превью — играем тем, что уже есть
                         fresh = runCatching { engine.refreshStreamUrls(item) }.getOrDefault(item)
+                        refreshed = true
                     }
-                    val candidates = listOf(fresh.videoUrl to true, fresh.audioUrl to false)
-                        .filter { it.first.isNotBlank() }
-                    for ((u, isVideo) in candidates) {
-                        val f = downloadPreviewFile(previewClient, u, item.jobId)
-                        if (f != null) return@runCatching (f to isVideo)
+                    val firstVideo = fresh.videoUrl.takeIf { it.isNotBlank() }
+                        ?.let { downloadPreviewFile(previewClient, it, item.jobId, true) }
+                    if (firstVideo != null) return@runCatching (firstVideo to true)
+                    if (!refreshed) {
+                        // v1.4.2: в очереди могла остаться битая ссылка (web playAddr = 403) или старая подпись CDN
+                        val again = runCatching { engine.refreshStreamUrls(fresh) }.getOrDefault(fresh)
+                        fresh = again
+                        val newVideoUrl = again.videoUrl
+                        if (newVideoUrl.isNotBlank() && newVideoUrl != item.videoUrl) {
+                            val f = downloadPreviewFile(previewClient, newVideoUrl, item.jobId, true)
+                            if (f != null) return@runCatching (f to true)
+                        }
                     }
+                    val audio = fresh.audioUrl.takeIf { it.isNotBlank() }
+                        ?.let { downloadPreviewFile(previewClient, it, item.jobId, false) }
+                    if (audio != null) return@runCatching (audio to false)
                     null
                 }.getOrNull()
             }
@@ -903,12 +915,21 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    /** v1.4.1: скачать короткое видео в кеш с нужными заголовками (VideoView не умеет ставить UA/Referer). */
-    private fun downloadPreviewFile(client: OkHttpClient, url: String, jobId: String): File? {
+    /** v1.4.2: скачать файл предпросмотра в кеш с заголовками. Имя зависит от URL, видео и звук не смешиваются. */
+    private fun downloadPreviewFile(client: OkHttpClient, url: String, jobId: String, isVideo: Boolean): File? {
         val dir = File(cacheDir, "preview").apply { mkdirs() }
         val safeJob = jobId.ifBlank { "preview" }
-        val out = File(dir, "preview_${safeJob}.bin")
-        if (out.exists() && out.length() > 10_000L) return out
+        val kind = if (isVideo) "video" else "audio"
+        val ext = if (isVideo) "mp4" else "mp3"
+        val key = Integer.toHexString(url.hashCode())
+        val out = File(dir, "preview_${safeJob}_${kind}_$key.$ext")
+        if (out.exists() && out.length() > 10_000L && (!isVideo || hasMp4Header(out))) return out
+        // убрать старые файлы этого job (прошлый формат кеша и старые ссылки)
+        runCatching {
+            dir.listFiles()?.filter {
+                it != out && (it.name.startsWith("preview_${safeJob}_") || it.name == "preview_${safeJob}.bin")
+            }?.forEach { it.delete() }
+        }
         val limit = 90L * 1024L * 1024L
         val req = Request.Builder()
             .url(url)
@@ -938,7 +959,7 @@ class MainActivity : AppCompatActivity() {
                         }
                     }
                 }
-                if (total <= 10_000L) {
+                if (total <= 10_000L || (isVideo && !hasMp4Header(out))) {
                     out.delete()
                     return null
                 }
@@ -948,6 +969,18 @@ class MainActivity : AppCompatActivity() {
             out.delete()
             null
         }
+    }
+
+    /** v1.4.2: настоящий mp4 начинается с «ftyp» на смещении 4 (а не HTML-страница или звук). */
+    private fun hasMp4Header(file: File): Boolean {
+        return runCatching {
+            if (file.length() < 12L) return false
+            java.io.FileInputStream(file).use { input ->
+                val head = ByteArray(12)
+                if (input.read(head) < 8) return false
+                String(head, 4, 4, Charsets.ISO_8859_1) == "ftyp"
+            }
+        }.getOrDefault(false)
     }
 
     override fun onResume() {
