@@ -47,7 +47,7 @@ object FullTrackFinder {
     private const val DURATION_TOLERANCE_SEC = 6
     private const val SEARCH_TIMEOUT_SEC = 25L
     private const val DOWNLOAD_TIMEOUT_SEC = 45L
-    private val SOURCE_ORDER = listOf("zaycev", "soundcloud", "archive", "musify", "piped", "cobalt")
+    private val SOURCE_ORDER = listOf("zaycev", "soundcloud", "archive", "musify", "piped", "invidious", "cobalt")
 
     // Public Piped API instances (YouTube): each is tried in order until one answers.
     private val PIPED_INSTANCES = listOf(
@@ -96,6 +96,7 @@ object FullTrackFinder {
         jobId: String,
         cobaltApiUrl: String = "",
         cobaltApiKey: String = "",
+        invidiousApiUrl: String = "",
     ): FullTrackOutcome {
         if (title.isBlank()) return FullTrackOutcome(null, "")
         val cobaltReady = cobaltApiUrl.isNotBlank()
@@ -108,7 +109,7 @@ object FullTrackFinder {
                     return@Callable SearchOutcome(src, "skip", emptyList())
                 }
                 try {
-                    val all = searchProvider(src, artist, title, officialDurationSec, cobaltApiUrl, cobaltApiKey)
+                    val all = searchProvider(src, artist, title, officialDurationSec, cobaltApiUrl, cobaltApiKey, invidiousApiUrl)
                     val good = all
                         .filter { it.downloadEnabled && matches(it, artist, title, officialDurationSec) }
                         .sortedWith(compareByDescending<Candidate> { it.bitrate }.thenByDescending { it.durationSec })
@@ -141,7 +142,7 @@ object FullTrackFinder {
             var done = false
             for (c in outcome.candidates.take(2)) {
                 val dl = try {
-                    downloadProvider(src, ctx, c, jobId, cobaltApiUrl, cobaltApiKey)
+                    downloadProvider(src, ctx, c, jobId, cobaltApiUrl, cobaltApiKey, invidiousApiUrl)
                 } catch (e: Throwable) {
                     statusBySource[src] = statusOf(e)
                     BotState.log("[#$jobId] Full: $src скачивание не удалось: ${e.message?.take(80)}")
@@ -176,12 +177,14 @@ object FullTrackFinder {
         officialSec: Int,
         cobaltApiUrl: String,
         cobaltApiKey: String,
+        invidiousApiUrl: String = "",
     ): List<Candidate> = when (source) {
         "zaycev" -> searchZaycev(artist, title)
         "musify" -> searchMusify(artist, title)
         "soundcloud" -> searchSoundcloud(artist, title)
         "archive" -> searchArchive(artist, title)
         "piped" -> searchPiped(artist, title)
+        "invidious" -> searchInvidious(artist, title, invidiousApiUrl)
         "cobalt" -> searchYouTube(artist, title)
         else -> emptyList()
     }
@@ -193,6 +196,7 @@ object FullTrackFinder {
         jobId: String,
         cobaltApiUrl: String,
         cobaltApiKey: String,
+        invidiousApiUrl: String = "",
     ): Pair<File, String>? = when (source) {
         "zaycev" -> downloadZaycev(ctx, c, jobId)
         "musify" -> downloadWithCobaltFallback(ctx, c, jobId, cobaltApiUrl, cobaltApiKey) {
@@ -205,6 +209,7 @@ object FullTrackFinder {
         "piped" -> downloadWithCobaltFallback(ctx, c, jobId, cobaltApiUrl, cobaltApiKey) {
             downloadPiped(ctx, c, jobId)
         }
+        "invidious" -> downloadInvidious(ctx, c, jobId, invidiousApiUrl)
         "cobalt" -> downloadCobalt(ctx, c, jobId, cobaltApiUrl, cobaltApiKey)
         else -> null
     }
@@ -664,6 +669,73 @@ object FullTrackFinder {
         }
         if (lastErr != null) throw lastErr
         return null
+    }
+
+    // ── Invidious (YouTube frontend): REST search + adaptive audio ───────────
+
+    private fun searchInvidious(artist: String, title: String, baseUrl: String): List<Candidate> {
+        val base = baseUrl.trim().trimEnd('/')
+        if (base.isBlank()) return emptyList()
+        val q = encode("$artist $title".trim())
+        val raw = getText(
+            "$base/api/v1/search?q=$q&type=video",
+            ua = BROWSER_UA,
+            extraHeaders = mapOf("Accept" to "application/json"),
+        )
+        val arr = if (raw.trim().startsWith("[")) JSONArray(raw) else JSONObject(raw).optJSONArray("items") ?: JSONArray()
+        val out = mutableListOf<Candidate>()
+        for (i in 0 until minOf(arr.length(), 8)) {
+            val it = arr.optJSONObject(i) ?: continue
+            val vid = it.optString("videoId").ifBlank { it.optString("id") }
+            if (vid.isBlank()) continue
+            val t = it.optString("title").trim()
+            if (t.isBlank()) continue
+            val author = it.optString("author").ifBlank { it.optString("uploader") }
+            val dur = it.optInt("lengthSeconds", it.optInt("duration", 0))
+            out.add(
+                Candidate(
+                    id = vid,
+                    artist = author,
+                    title = t,
+                    durationSec = dur,
+                    bitrate = 0,
+                    downloadEnabled = true,
+                    url = "https://www.youtube.com/watch?v=$vid",
+                    yt = true,
+                )
+            )
+        }
+        return out
+    }
+
+    private fun downloadInvidious(ctx: Context, c: Candidate, jobId: String, baseUrl: String): Pair<File, String>? {
+        val base = baseUrl.trim().trimEnd('/')
+        if (base.isBlank()) return null
+        val raw = getText(
+            "$base/api/v1/videos/${c.id}",
+            ua = BROWSER_UA,
+            extraHeaders = mapOf("Accept" to "application/json"),
+        )
+        val root = JSONObject(raw)
+        val formats = root.optJSONArray("adaptiveFormats")
+            ?: root.optJSONArray("formatStreams")
+            ?: return null
+        var bestUrl = ""
+        var bestBitrate = -1
+        for (i in 0 until formats.length()) {
+            val f = formats.optJSONObject(i) ?: continue
+            val mime = (f.optString("type").ifBlank { f.optString("mimeType") }).lowercase(Locale.US)
+            if (!mime.startsWith("audio/")) continue
+            val u = f.optString("url")
+            if (u.isBlank()) continue
+            val br = f.optInt("bitrate", 0)
+            if (br > bestBitrate) {
+                bestBitrate = br
+                bestUrl = u
+            }
+        }
+        if (bestUrl.isBlank()) return null
+        return downloadToTemp(ctx, bestUrl, jobId, "invidious", mapOf("Accept" to "*/*"), acceptAnyAudio = true)
     }
 
     // ── Cobalt (YouTube → MP3) + YouTube search scrape ──────────────────────

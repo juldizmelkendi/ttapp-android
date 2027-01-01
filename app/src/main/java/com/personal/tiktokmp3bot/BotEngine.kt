@@ -275,6 +275,7 @@ class BotEngine(private val ctx: Context) {
             .put(JSONObject().put("text", "📥 Очередь").put("callback_data", "m:queue"))
         val row2 = JSONArray()
             .put(JSONObject().put("text", "❓ Помощь").put("callback_data", "m:help"))
+            .put(JSONObject().put("text", "⚠️ Ошибки").put("callback_data", "m:errors"))
         return JSONObject().put("inline_keyboard", JSONArray().put(row1).put(row2))
     }
 
@@ -317,6 +318,23 @@ class BotEngine(private val ctx: Context) {
             "• Автопилот — сразу скачивать MP3 без кнопок\n" +
             "• После ссылки показываю статус: читаю ролик → ищу трек → отправляю MP3\n\n" +
             "Кнопка «📊 Статус» покажет, что бот работает."
+
+    private fun buildErrorsText(chatId: String): String {
+        val errors = QueueStore.pendingForChat(chatId).filter { it.status == QueueStatus.ERROR }
+        if (errors.isEmpty()) return "✅ Ошибок нет."
+        val sb = StringBuilder("❌ Ошибки (${errors.size})\n\n")
+        errors.take(20).forEachIndexed { idx, it ->
+            sb.append("${idx + 1}. ${it.tiktokUrl}\n   Причина: ${it.errorNote}\n\n")
+        }
+        return sb.toString().trim()
+    }
+
+    private fun buildErrorsKeyboard(): JSONObject {
+        val row = JSONArray()
+            .put(JSONObject().put("text", "⬅️ Очередь").put("callback_data", "m:queue"))
+            .put(JSONObject().put("text", "⬅️ Меню").put("callback_data", "m:menu"))
+        return JSONObject().put("inline_keyboard", JSONArray().put(row))
+    }
 
     /** v1.5.0: показать экран меню в том же сообщении; если не вышло — прислать новое. */
     private fun showMenuScreen(
@@ -1033,15 +1051,32 @@ class BotEngine(private val ctx: Context) {
         return JSONObject().put("inline_keyboard", JSONArray().put(row1).put(row2))
     }
 
-    private fun buildQueueKeyboard(count: Int): JSONObject {
+    private fun appendFeedbackRow(markup: JSONObject?, itemId: String): JSONObject? {
+        if (markup == null || itemId.isBlank()) return markup
+        val kb = markup.optJSONArray("inline_keyboard") ?: return markup
+        val row = JSONArray()
+            .put(JSONObject().put("text", "✅ Верно").put("callback_data", "fb:1:$itemId"))
+            .put(JSONObject().put("text", "❌ Неверно").put("callback_data", "fb:-1:$itemId"))
+        kb.put(row)
+        return markup
+    }
+
+    private fun buildQueueKeyboard(count: Int, errorCount: Int = 0): JSONObject {
         val row1 = JSONArray()
             .put(JSONObject().put("text", "▶️ Скачать все MP3 ($count)").put("callback_data", "q:all"))
         val row2 = JSONArray()
             .put(JSONObject().put("text", "🎵 Только последний").put("callback_data", "q:last"))
             .put(JSONObject().put("text", "🗑 Очистить").put("callback_data", "q:clear"))
+        val rows = JSONArray().put(row1).put(row2)
+        if (errorCount > 0) {
+            val rowErr = JSONArray()
+                .put(JSONObject().put("text", "⚠️ Ошибки ($errorCount)").put("callback_data", "m:errors"))
+            rows.put(rowErr)
+        }
         val row3 = JSONArray()
             .put(JSONObject().put("text", "⬅️ Меню").put("callback_data", "m:menu"))
-        return JSONObject().put("inline_keyboard", JSONArray().put(row1).put(row2).put(row3))
+        rows.put(row3)
+        return JSONObject().put("inline_keyboard", rows)
     }
 
     private fun sendOrUpdateQueueSummary(cfg: BotConfig, chatId: String, replyToMsgId: Long, editMessageId: Long = 0L) {
@@ -1057,13 +1092,20 @@ class BotEngine(private val ctx: Context) {
             summaryPrefs.edit().remove(chatId).apply()
             return
         }
+        val errorCount = pending.count { it.status == QueueStatus.ERROR }
         val preview = pending.take(5).mapIndexed { idx, it ->
-            val d = if (it.durationSec > 0) " (${it.durationSec / 60}:%02d)".format(it.durationSec % 60) else ""
-            "${idx + 1}. ${it.artist} — ${it.title}$d"
+            if (it.status == QueueStatus.ERROR) {
+                val short = it.tiktokUrl.take(40) + if (it.tiktokUrl.length > 40) "…" else ""
+                "${idx + 1}. ❌ $short"
+            } else {
+                val d = if (it.durationSec > 0) " (${it.durationSec / 60}:%02d)".format(it.durationSec % 60) else ""
+                "${idx + 1}. ${it.artist} — ${it.title}$d"
+            }
         }.joinToString("\n")
         val more = if (pending.size > 5) "\n…и ещё ${pending.size - 5}" else ""
-        val text = "📥 В очереди треков: ${pending.size}\n\n$preview$more\n\nНажми кнопку ниже или открой вкладку «Очередь» в приложении:"
-        val kb = buildQueueKeyboard(pending.size)
+        val errLine = if (errorCount > 0) "\n⚠️ Ошибок: $errorCount" else ""
+        val text = "📥 В очереди треков: ${pending.size}$errLine\n\n$preview$more\n\nНажми кнопку ниже или открой вкладку «Очередь» в приложении:"
+        val kb = buildQueueKeyboard(pending.size, errorCount)
 
         val oldId = editMessageId.takeIf { it > 0L } ?: summaryPrefs.getLong(chatId, 0L)
         if (oldId > 0L) {
@@ -1188,36 +1230,50 @@ class BotEngine(private val ctx: Context) {
         var recCover = coverUrl
         var recognized = false
         var officialSec = 0
-        if (cfg.recognizeTracks && !musicOriginal && audioUrl.isNotBlank() && ShazamNative.isAvailable()) {
+        if (cfg.recognizeTracks && audioUrl.isNotBlank() && ShazamNative.isAvailable()) {
             BotState.setActivity("Определяю трек (#$jobId)...")
             onProgress?.invoke("🎧 Определяю трек (#$jobId)…")
             val prefix = runCatching { downloadPrefixBytes(audioUrl, 1_800_000) }.getOrNull()
             if (prefix != null && prefix.isNotEmpty()) {
-                val rec = runCatching { recognizeWithShazamNative(prefix, jobId) }.getOrNull()
-                // Сверяем с метаданными TikTok, чтобы не подменять трек неверным результатом
-                val matchesTiktok = rec != null && rec.title.isNotBlank() &&
-                    (musicTitle.isBlank() || musicTitle.lowercase(Locale.US).contains("original sound") || titlesMatch(rec.title, musicTitle))
-                if (rec != null && rec.title.isNotBlank() && !isLikelyGenericMatch(rec.artist, rec.title) && matchesTiktok) {
-                    recTitle = rec.title
-                    recArtist = rec.artist.ifBlank { recArtist }
-                    recAlbum = rec.album
-                    if (rec.coverUrl.isNotBlank()) recCover = rec.coverUrl
+                val shazamRec = runCatching { recognizeWithShazamNative(prefix, jobId) }.getOrNull()
+                // v1.9.0: двойная проверка — AudD должен подтвердить Shazam (если доступен)
+                val auddRec = runCatching { recognizeWithAudd(prefix, "audio.mp3", cfg.auddToken, jobId) }.getOrNull()
+                val shazamGeneric = shazamRec != null && isLikelyGenericMatch(shazamRec.artist, shazamRec.title)
+                val auddGeneric = auddRec != null && isLikelyGenericMatch(auddRec.artist, auddRec.title)
+                val disagreed = shazamRec != null && auddRec != null &&
+                    !shazamGeneric && !auddGeneric &&
+                    !titlesMatch(shazamRec.title, auddRec.title)
+                val matchesTiktok = shazamRec != null && shazamRec.title.isNotBlank() &&
+                    (musicTitle.isBlank() || musicTitle.lowercase(Locale.US).contains("original sound") || titlesMatch(shazamRec.title, musicTitle))
+                val useShazam = shazamRec != null && shazamRec.title.isNotBlank() && !shazamGeneric &&
+                    (auddRec == null || auddRec.title.isBlank() || auddGeneric || titlesMatch(shazamRec.title, auddRec.title)) &&
+                    matchesTiktok
+                if (useShazam) {
+                    recTitle = shazamRec!!.title
+                    recArtist = shazamRec.artist.ifBlank { recArtist }
+                    recAlbum = shazamRec.album
+                    if (shazamRec.coverUrl.isNotBlank()) recCover = shazamRec.coverUrl
                     recognized = true
                     officialSec = runCatching { fetchOfficialDurationSec(recArtist, recTitle) }.getOrDefault(0)
-                    BotState.log("[#$jobId] Распознано при сканировании: $recArtist — $recTitle")
-                } else if (rec != null && rec.title.isNotBlank()) {
-                    BotState.log("[#$jobId] Shazam не совпал с TikTok (${rec.artist} — ${rec.title}), использую метаданные TikTok")
+                    BotState.log("[#$jobId] Распознано при сканировании: $recArtist — $recTitle" +
+                        if (auddRec != null && !auddGeneric) " (AudD подтвердил)" else "")
+                } else if (shazamRec != null && shazamRec.title.isNotBlank()) {
+                    if (disagreed) {
+                        BotState.log("[#$jobId] Shazam и AudD не совпали (${shazamRec.artist} — ${shazamRec.title} vs ${auddRec?.artist} — ${auddRec?.title}), использую метаданные TikTok")
+                    } else {
+                        BotState.log("[#$jobId] Shazam не совпал с TikTok (${shazamRec.artist} — ${shazamRec.title}), использую метаданные TikTok")
+                    }
                 }
             }
         }
 
-        if (musicOriginal) {
-            // Оригинальный звук TikTok: считаем, что полный оригинал уже есть в TikTok
+        if (musicOriginal && !recognized) {
+            // Оригинальный звук TikTok без распознавания: полный оригинал уже в TikTok
             officialSec = duration
-            recognized = true
             BotState.log("[#$jobId] TikTok: оригинальный звук (длит. ${fmtDur(duration)}) — поиск полной версии не нужен")
         }
 
+        val videoHint = runCatching { VideoTextRecognizer.extractText(ctx, videoUrl, jobId) }.getOrDefault("")
         val item = QueueItem(
             id = UUID.randomUUID().toString(),
             jobId = jobId,
@@ -1237,6 +1293,7 @@ class BotEngine(private val ctx: Context) {
             recognized = recognized,
             officialDurationSec = officialSec,
             musicOriginal = musicOriginal,
+            videoTextHint = videoHint,
         )
         QueueStore.add(ctx, item)
         BotState.log("[#$jobId] Добавлено в очередь: ${item.artist} — ${item.title}")
@@ -1326,6 +1383,7 @@ class BotEngine(private val ctx: Context) {
                 ctx, artist, title, officialSec, jobId,
                 cobaltApiUrl = cfg.cobaltApiUrl,
                 cobaltApiKey = cfg.cobaltApiKey,
+                invidiousApiUrl = cfg.invidiousApiUrl,
             )
         }.onFailure { e ->
             BotState.log("[#$jobId] Full поиск сбой: ${e.message}")
@@ -1441,7 +1499,7 @@ class BotEngine(private val ctx: Context) {
                 var fullTrackNote = ""
                 var officialSec = 0
 
-                if (cfg.recognizeTracks && !fresh.recognized && !fresh.musicOriginal) {
+                if (cfg.recognizeTracks && !fresh.recognized) {
                     BotState.setActivity("Определяю трек (#$jobId)...")
                     setStatus("🎧 Определяю трек (#$jobId)…")
                     // Multi-window sampling: start at 30% (hook/chorus), fallback to 0% (beginning)
@@ -1463,28 +1521,33 @@ class BotEngine(private val ctx: Context) {
                     }
 
                     val shazamLooksGeneric = shazamRec != null && isLikelyGenericMatch(shazamRec.artist, shazamRec.title)
+                    // v1.9.0: AudD всегда вызывается для двойной проверки (если Shazam что-то нашёл)
                     var auddRec: TrackRecognition? = null
-                    if (shazamRec == null || shazamLooksGeneric) {
-                        if (shazamLooksGeneric) {
-                            BotState.log("[#$jobId] Shazam дал подозрительный тег (${shazamRec?.title}), перепроверяю AudD...")
-                        }
+                    if (shazamRec != null && !shazamLooksGeneric) {
+                        BotState.log("[#$jobId] Проверяю Shazam через AudD...")
+                    } else if (shazamLooksGeneric) {
+                        BotState.log("[#$jobId] Shazam дал подозрительный тег (${shazamRec?.title}), перепроверяю AudD...")
+                    }
+                    auddRec = runCatching {
+                        recognizeWithAudd(midSample, fileName, cfg.auddToken, jobId)
+                    }.onFailure { e ->
+                        BotState.log("[#$jobId] AudD (середина) ошибка: ${e.message}")
+                    }.getOrNull()
+                    if (auddRec == null && tmpAudioFile.length() > 1_800_000L) {
                         auddRec = runCatching {
-                            recognizeWithAudd(midSample, fileName, cfg.auddToken, jobId)
+                            recognizeWithAudd(headSample, fileName, cfg.auddToken, jobId)
                         }.onFailure { e ->
-                            BotState.log("[#$jobId] AudD (середина) ошибка: ${e.message}")
+                            BotState.log("[#$jobId] AudD (начало) ошибка: ${e.message}")
                         }.getOrNull()
-                        if (auddRec == null && tmpAudioFile.length() > 1_800_000L) {
-                            auddRec = runCatching {
-                                recognizeWithAudd(headSample, fileName, cfg.auddToken, jobId)
-                            }.onFailure { e ->
-                                BotState.log("[#$jobId] AudD (начало) ошибка: ${e.message}")
-                            }.getOrNull()
-                        }
                     }
 
                     val auddLooksGeneric = auddRec != null && isLikelyGenericMatch(auddRec.artist, auddRec.title)
-                    val rec = when {
-                        shazamRec != null && !shazamLooksGeneric -> shazamRec
+                    val disagreed = shazamRec != null && auddRec != null &&
+                        !shazamLooksGeneric && !auddLooksGeneric &&
+                        !titlesMatch(shazamRec.title, auddRec.title)
+                    val rec = if (disagreed) null else when {
+                        shazamRec != null && !shazamLooksGeneric &&
+                            (auddRec == null || auddRec.title.isBlank() || auddLooksGeneric || titlesMatch(shazamRec.title, auddRec.title)) -> shazamRec
                         auddRec != null && !auddLooksGeneric -> auddRec
                         else -> shazamRec ?: auddRec
                     }
@@ -1498,8 +1561,12 @@ class BotEngine(private val ctx: Context) {
                         }
                     }
 
-                    val recMatchesTiktok = rec != null && rec.title.isNotBlank() &&
-                        (fresh.title.isBlank() || fresh.title.lowercase(Locale.US).contains("original sound") || titlesMatch(rec.title, fresh.title))
+                    val recMatchesTiktok = if (fresh.musicOriginal) {
+                        rec != null && rec.title.isNotBlank() && !isLikelyGenericMatch(rec.artist, rec.title)
+                    } else {
+                        rec != null && rec.title.isNotBlank() &&
+                            (fresh.title.isBlank() || fresh.title.lowercase(Locale.US).contains("original sound") || titlesMatch(rec.title, fresh.title))
+                    }
                     val useRec = rec != null && rec.title.isNotBlank() && recMatchesTiktok
                     if (useRec) {
                         title = rec!!.title
@@ -1507,7 +1574,7 @@ class BotEngine(private val ctx: Context) {
                         album = rec.album
                         if (rec.coverUrl.isNotBlank()) coverUrl = rec.coverUrl
                         fileName = safeFileName(artist, title)
-                        markup = buildButtons(rec)
+                        markup = appendFeedbackRow(buildButtons(rec), item.id)
                         BotState.recordRecognized(ctx)
                         BotState.log("[#$jobId] Распознано (${rec.source}): $artist — $title")
 
@@ -1531,6 +1598,10 @@ class BotEngine(private val ctx: Context) {
                     }
                 }
 
+                if (fresh.musicOriginal && officialSec <= 0) {
+                    officialSec = if (fresh.officialDurationSec > 0) fresh.officialDurationSec else fresh.durationSec
+                }
+
                 if (cfg.recognizeTracks && fresh.recognized) {
                     officialSec = fresh.officialDurationSec
                     val tikTokHasFull = officialSec > 0 && fresh.durationSec > 0 && fresh.durationSec >= officialSec - 6
@@ -1539,7 +1610,7 @@ class BotEngine(private val ctx: Context) {
                     } else if (fresh.durationSec > 0 && officialSec > 0 && officialSec - fresh.durationSec >= 18) {
                         fragmentNote = "⏱ Фрагмент TikTok (${fmtDur(fresh.durationSec)} из ${fmtDur(officialSec)})"
                     }
-                    markup = buildButtons(TrackRecognition(source = "scan", title = title, artist = artist, album = album, coverUrl = coverUrl))
+                    markup = appendFeedbackRow(buildButtons(TrackRecognition(source = "scan", title = title, artist = artist, album = album, coverUrl = coverUrl)), item.id)
                     if (!tikTokHasFull) {
                         setStatus("💿 Ищу полную версию (#$jobId)…")
                         val stage = fullTrackStage(cfg, item, artist, title, officialSec, jobId, fileName)
@@ -1593,6 +1664,7 @@ class BotEngine(private val ctx: Context) {
                             if (fullTrackNote.isNotBlank()) append("\n").append(fullTrackNote)
                         }
                         if (altMatchNote.isNotBlank()) append("\n").append(altMatchNote)
+                        if (fresh.videoTextHint.isNotBlank()) append("\n📝 Подсказка с видео: ").append(fresh.videoTextHint.take(120))
                         append("\n🔗 ").append(fresh.tiktokUrl)
                         if (markup != null) append("\n\nПолная версия на площадках 👇")
                     }
@@ -1643,18 +1715,7 @@ class BotEngine(private val ctx: Context) {
             QueueStore.update(ctx, item.id) {
                 it.copy(status = QueueStatus.ERROR, errorNote = human)
             }
-            if (sendToTelegram && cfg.botToken.isNotBlank() && item.chatId.isNotBlank()) {
-                runCatching {
-                    tgPost(
-                        cfg.botToken,
-                        "sendMessage",
-                        JSONObject()
-                            .put("chat_id", item.chatId)
-                            .put("text", "😔 Не получилось достать музыку.\n$human\n\n🔗 ${item.tiktokUrl}\nКод обращения: #$jobId")
-                            .put("reply_to_message_id", item.messageId)
-                    )
-                }
-            }
+
         } finally {
             if (BotState.running.value) {
                 BotState.setActivity("Онлайн • жду ссылки TikTok")
@@ -1702,6 +1763,18 @@ class BotEngine(private val ctx: Context) {
             return
         }
 
+        if (data.startsWith("fb:")) {
+            answer(if (data.startsWith("fb:1")) "Спасибо!" else "Учтём.")
+            val parts = data.split(":")
+            val value = parts.getOrNull(1)?.toIntOrNull() ?: 0
+            val itemId = parts.getOrNull(2).orEmpty()
+            if (itemId.isNotBlank()) {
+                QueueStore.update(ctx, itemId) { it.copy(recognitionFeedback = value) }
+                BotState.log("[feedback] item=$itemId value=$value")
+            }
+            return
+        }
+
         when (data) {
             "m:menu" -> {
                 answer()
@@ -1718,6 +1791,10 @@ class BotEngine(private val ctx: Context) {
             "m:help" -> {
                 answer()
                 showMenuScreen(cfg, chatId, msgId, buildHelpText(), buildBackMenuKeyboard())
+            }
+            "m:errors" -> {
+                answer()
+                showMenuScreen(cfg, chatId, msgId, buildErrorsText(chatId), buildErrorsKeyboard())
             }
             "q:all" -> {
                 val pending = QueueStore.pendingForChat(chatId).reversed()
@@ -1889,7 +1966,6 @@ class BotEngine(private val ctx: Context) {
         }
 
         var addedCount = 0
-        val failedUrls = mutableListOf<String>()
         try {
             for ((idx, url) in urls.withIndex()) {
                 if (urls.size > 1) setStatus("🔍 Сканирую ${idx + 1} из ${urls.size}…")
@@ -1907,47 +1983,27 @@ class BotEngine(private val ctx: Context) {
                     BotState.recordError(ctx)
                     UserStore.recordError(ctx, userId)
                     val jobId = makeJobId()
-                    failedUrls.add(url)
+                    val human = humanizeError(err)
                     BotState.log("[#$jobId] Ошибка сканирования: ${err.message}")
                     setStatus("😔 Не удалось прочитать ролик")
-                    if (urls.size == 1) {
-                        val human = humanizeError(err)
-                        val detail = (err.message ?: "").trim().take(200)
-                        val text = buildString {
-                            append("😔 Не получилось прочитать ролик.\n").append(human)
-                            if (detail.isNotBlank() && !human.contains(detail)) {
-                                append("\nПричина: ").append(detail)
-                            }
-                            append("\n\n🔗 ").append(url).append("\nКод обращения: #").append(jobId)
-                        }
-                        runCatching {
-                            tgPost(
-                                cfg.botToken,
-                                "sendMessage",
-                                JSONObject()
-                                    .put("chat_id", chatId)
-                                    .put("text", text)
-                                    .put("reply_to_message_id", msgId)
-                            )
-                        }
-                    }
+                    val norm = url.substringBefore('?').trimEnd('/').lowercase()
+                    QueueStore.add(ctx, QueueItem(
+                        id = java.util.UUID.randomUUID().toString(),
+                        jobId = jobId,
+                        chatId = chatId,
+                        userId = userId,
+                        messageId = msgId,
+                        tiktokUrl = url,
+                        normUrl = norm,
+                        title = url,
+                        artist = "TikTok",
+                        status = QueueStatus.ERROR,
+                        errorNote = human,
+                    ))
                 }
             }
-            if (cfg.queueMode && addedCount > 0 && QueueStore.pendingForChat(chatId).isNotEmpty()) {
+            if (cfg.queueMode && QueueStore.pendingForChat(chatId).isNotEmpty()) {
                 sendOrUpdateQueueSummary(cfg, chatId, msgId)
-            }
-            if (urls.size > 1 && failedUrls.isNotEmpty()) {
-                val note = failedUrls.take(5).joinToString("\n")
-                runCatching {
-                    tgPost(
-                        cfg.botToken,
-                        "sendMessage",
-                        JSONObject()
-                            .put("chat_id", chatId)
-                            .put("text", "⚠️ Добавлено: $addedCount из ${urls.size}. Не удалось прочитать:\n$note")
-                            .put("reply_to_message_id", msgId)
-                    )
-                }
             }
         } finally {
             if (statusMsgId > 0L) tgDeleteMessage(cfg, chatId, statusMsgId)
