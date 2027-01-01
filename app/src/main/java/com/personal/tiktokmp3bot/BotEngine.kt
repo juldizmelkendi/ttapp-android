@@ -960,11 +960,39 @@ class BotEngine(private val ctx: Context) {
         return item
     }
 
+    /** v1.4.2: ссылка на видео из tiktok-web (playAddr) почти всегда отдаёт 403 на CDN. Проверяем коротким Range-запросом. */
+    fun isVideoUrlPlayable(url: String): Boolean {
+        if (url.isBlank() || !url.startsWith("http")) return false
+        return runCatching {
+            val req = Request.Builder()
+                .url(url)
+                .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+                .header("Referer", "https://www.tiktok.com/")
+                .header("Range", "bytes=0-2047")
+                .get()
+                .build()
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@runCatching false
+                val ct = resp.header("Content-Type") ?: ""
+                val body = resp.body?.bytes() ?: ByteArray(0)
+                if (body.isEmpty()) return@runCatching false
+                val mp4 = body.size >= 8 && String(body, 4, 4, Charsets.ISO_8859_1) == "ftyp"
+                ct.startsWith("video/") || mp4
+            }
+        }.getOrDefault(false)
+    }
+
     fun refreshStreamUrls(item: QueueItem): QueueItem {
         val data = fetchTikTokAudio(item.tiktokUrl, item.jobId, BotConfig.load(ctx))
         val musicInfo = data.optJSONObject("music_info")
         val audioUrl = data.optString("music").ifBlank { musicInfo?.optString("play") ?: item.audioUrl }
-        val videoUrl = data.optString("play").ifBlank { item.videoUrl }
+        // v1.4.2: берём только проверенную ссылку на видео, иначе оставляем прежнюю
+        val videoCandidates = listOf(data.optString("play"), data.optString("wmplay"))
+            .map { it.trim() }
+            .filter { it.startsWith("http") }
+            .distinct()
+        val freshVideo = videoCandidates.firstOrNull { isVideoUrlPlayable(it) }
+        val videoUrl = freshVideo ?: item.videoUrl
         val coverUrl = musicInfo?.optString("cover")?.ifBlank { null }
             ?: data.optString("cover", item.coverUrl)
         val updated = item.copy(audioUrl = audioUrl, videoUrl = videoUrl, coverUrl = coverUrl)
