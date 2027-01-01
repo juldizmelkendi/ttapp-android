@@ -195,7 +195,9 @@ object FullTrackFinder {
         cobaltApiKey: String,
     ): Pair<File, String>? = when (source) {
         "zaycev" -> downloadZaycev(ctx, c, jobId)
-        "musify" -> downloadMusify(ctx, c, jobId)
+        "musify" -> downloadWithCobaltFallback(ctx, c, jobId, cobaltApiUrl, cobaltApiKey) {
+            downloadMusify(ctx, c, jobId)
+        }
         "soundcloud" -> downloadWithCobaltFallback(ctx, c, jobId, cobaltApiUrl, cobaltApiKey) {
             downloadSoundcloud(ctx, c, jobId)
         }
@@ -608,47 +610,60 @@ object FullTrackFinder {
     }
 
     private fun downloadPiped(ctx: Context, c: Candidate, jobId: String): Pair<File, String>? {
-        val base = c.extra
-        val raw = getText(
-            "$base/streams/${c.id}",
-            ua = BROWSER_UA,
-            extraHeaders = mapOf("Accept" to "application/json"),
-        )
-        val root = JSONObject(raw)
-        if (root.optString("error").isNotBlank()) {
-            throw RuntimeException("piped: ${root.optString("error").take(60)}")
-        }
-        val streams = root.optJSONArray("audioStreams") ?: return null
-        var best: JSONObject? = null
-        var bestScore = -1
-        for (i in 0 until streams.length()) {
-            val s = streams.optJSONObject(i) ?: continue
-            val u = s.optString("url")
-            if (u.isBlank()) continue
-            val mime = s.optString("mimeType").lowercase(Locale.US)
-            val br = s.optInt("bitrate", 0)
-            val kindScore = when {
-                mime.contains("audio/mp4") -> 2
-                mime.contains("audio/webm") -> 1
-                else -> 0
+        val bases = (listOf(c.extra) + PIPED_INSTANCES).filter { it.isNotBlank() }.distinct()
+        var lastErr: Throwable? = null
+        for (base in bases) {
+            try {
+                val raw = getText(
+                    "$base/streams/${c.id}",
+                    ua = BROWSER_UA,
+                    extraHeaders = mapOf("Accept" to "application/json"),
+                )
+                val root = JSONObject(raw)
+                if (root.optString("error").isNotBlank()) {
+                    lastErr = RuntimeException("piped: ${root.optString("error").take(60)}")
+                    continue
+                }
+                val streams = root.optJSONArray("audioStreams") ?: continue
+                var best: JSONObject? = null
+                var bestScore = -1
+                for (i in 0 until streams.length()) {
+                    val s = streams.optJSONObject(i) ?: continue
+                    val u = s.optString("url")
+                    if (u.isBlank()) continue
+                    val mime = s.optString("mimeType").lowercase(Locale.US)
+                    val br = s.optInt("bitrate", 0)
+                    val kindScore = when {
+                        mime.contains("audio/mp4") -> 2
+                        mime.contains("audio/webm") -> 1
+                        else -> 0
+                    }
+                    val score = kindScore * 1_000_000 + br
+                    if (score > bestScore) {
+                        bestScore = score
+                        best = s
+                    }
+                }
+                val url = best?.optString("url").orEmpty()
+                if (url.isBlank()) continue
+                val mime = best?.optString("mimeType") ?: ""
+                val headers = mapOf(
+                    "Accept" to "*/*",
+                    "Origin" to "https://www.youtube.com",
+                )
+                val res = runCatching {
+                    downloadToTemp(ctx, url, jobId, "piped", headers, acceptAnyAudio = true)
+                }.getOrNull()
+                if (res != null) {
+                    BotState.log("[#" + jobId + "] Piped: скачано аудио YouTube (" + mime + ")")
+                    return res
+                }
+            } catch (e: Throwable) {
+                lastErr = e
             }
-            val score = kindScore * 1_000_000 + br
-            if (score > bestScore) {
-                bestScore = score
-                best = s
-            }
         }
-        val url = best?.optString("url").orEmpty()
-        if (url.isBlank()) return null
-        val mime = best?.optString("mimeType") ?: ""
-        val headers = mapOf(
-            "Accept" to "*/*",
-            "Origin" to "https://www.youtube.com",
-        )
-        val res = downloadToTemp(ctx, url, jobId, "piped", headers, acceptAnyAudio = true)
-            ?: return null
-        BotState.log("[#" + jobId + "] Piped: скачано аудио YouTube (" + mime + ")")
-        return res
+        if (lastErr != null) throw lastErr
+        return null
     }
 
     // ── Cobalt (YouTube → MP3) + YouTube search scrape ──────────────────────

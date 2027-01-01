@@ -49,6 +49,8 @@ data class QueueItem(
     val fullTrackDurationSec: Int = 0,
     val fullTrackNote: String = "",
     val recognized: Boolean = false,
+    // v1.7.1: TikTok пометил звук как оригинальный (не внешний трек)
+    val musicOriginal: Boolean = false,
     // v1.3 per-source full-track status: "zaycev:absent;soundcloud:ok;..."
     val fullTrackAttempts: String = "",
 ) {
@@ -86,6 +88,7 @@ data class QueueItem(
         .put("fullTrackDurationSec", fullTrackDurationSec)
         .put("fullTrackNote", fullTrackNote)
         .put("recognized", recognized)
+        .put("musicOriginal", musicOriginal)
         .put("fullTrackAttempts", fullTrackAttempts)
 
     companion object {
@@ -127,6 +130,7 @@ data class QueueItem(
                 fullTrackDurationSec = o.optInt("fullTrackDurationSec", 0),
                 fullTrackNote = o.optString("fullTrackNote", ""),
                 recognized = o.optBoolean("recognized", false),
+                musicOriginal = o.optBoolean("musicOriginal", false),
                 fullTrackAttempts = o.optString("fullTrackAttempts", ""),
             )
         }
