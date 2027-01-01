@@ -752,3 +752,47 @@ This module checks if a video URL can play. It reads the first bytes of the resp
 ## E. Происхождение
 Реролл мастер-документа на основе полного тирдауна v1.9.1. Заменяет предыдущие
 план/дизайн/инструкцию единым каноном, привязанным к фактическому коду.
+
+---
+
+# Часть VII. Переиспользование (§40)
+
+## §40. Что переиспользовать (код и архитектура)
+
+Рескан после PR #15–17 выявил дублирование. Канон: общая логика — в core/common и
+media/интерфейсы; не копировать.
+
+### 40.1 Дублирующиеся кластеры → цели
+| Кластер | Копии | Куда свести |
+|---|---|---|
+| OkHttp-клиенты | 6 (BotEngine, FullTrackFinder, VideoTextRecognizer, LanSyncClient, TelegramApi, MainActivity) | core/common/Http (фабрика, cookieJar TikTok) |
+| SHA-256 | 3 (BotEngine, FullTrackFinder, LanSyncClient) | core/common/Hash (готово) |
+| download-to-file | 6 (BotEngine, AppUpdater, FullTrackFinder, VideoTextRecognizer, LanSyncClient, MainActivity) | media/Downloader (лимит+прогресс+headers) |
+| UA-строки | 13 в 4 файлах | core/common/Http.UA_* (готово) |
+| host-checks tiktok/byteoversea | 2 (BotEngine, MainActivity) | core/common/Hosts |
+| norm/encode/unescape | BotEngine.normTitle, FullTrackFinder.norm/encode/unescapeHtml | RecognitionMatching + core/common/Text (готово) |
+| fmtDur | BotEngine | core/common/Format (готово) |
+| fmtUptime | BotEngine vs MainActivity — РАЗНЫЕ форматы | НЕ унифицировать вслепую; свести осознанно |
+| safeFileName/SAF-save | BotEngine + MainActivity | media/FileSaver |
+
+### 40.2 Уже извлечённое — переиспользовать шире
+- recognize/RecognitionMatching — матчинг для ingest/fulltrack.
+- core/common/ErrorCatalog — единые причины ошибок.
+- telegram/api/TelegramApi — транспорт для бота/статусов/сводки.
+- core/common/Hash/Text/Format/Http — общие helper'ы.
+
+### 40.3 Архитектурное переиспользование
+- Интерфейсы: AudioSource (ingest), FullTrackProvider (fulltrack), storage — замена без правок ядра.
+- core/common (Result/ErrorCatalog/Logger/Http/Hash/Format/Text) — общий фундамент.
+- media/Downloader + FileSaver — для ingest/fulltrack/preview/updater/sync.
+
+### 40.4 Кросс-платформенное (Android ↔ Windows)
+- Контракты QueueItem/Config/LAN API — единый источник правды (docs/architecture/contracts);
+  обе платформы валидируют из одной схемы (camelCase, default-поля).
+- Rust-ядро: shazam_native (FFT) уже общее; можно вынести нормализацию/матчинг в Rust
+  для переиспользования Android (JNI) и Windows (native).
+- LAN-протокол — один spec на обе платформы.
+
+### 40.5 Принцип
+Переиспользование через общий core/common + интерфейсы; дублирование устраняется
+постепенно (поведение 1:1); расхождения (fmtUptime) сводятся осознанно.
