@@ -8,6 +8,7 @@ import com.personal.tiktokmp3bot.ui.*
 import com.personal.tiktokmp3bot.recognize.RecognitionMatching
 import com.personal.tiktokmp3bot.core.common.ErrorCatalog
 import com.personal.tiktokmp3bot.core.common.ScanException
+import com.personal.tiktokmp3bot.telegram.api.TelegramApi
 import com.personal.tiktokmp3bot.R
 import com.personal.tiktokmp3bot.BuildConfig
 
@@ -187,61 +188,24 @@ class BotEngine(private val ctx: Context) {
 
     fun humanFromRaw(rawLower: String): String = ErrorCatalog.humanFromRaw(rawLower)
 
-    fun tgPost(token: String, method: String, body: JSONObject): JSONObject {
-        val req = Request.Builder()
-            .url("https://api.telegram.org/bot$token/$method")
-            .post(body.toString().toRequestBody(jsonType))
-            .build()
-        client.newCall(req).execute().use { resp ->
-            val json = JSONObject(resp.body?.string() ?: "{}")
-            if (!json.optBoolean("ok", false)) {
-                throw RuntimeException(json.optString("description", "Telegram API error"))
-            }
-            return json
-        }
-    }
+    fun tgPost(token: String, method: String, body: JSONObject): JSONObject =
+        TelegramApi.tgPost(token, method, body)
 
-    /** v1.5.0: «печатает…» в Telegram, чтобы было видно, что бот жив. */
-    private fun tgTyping(cfg: BotConfig, chatId: String, action: String = "typing") {
-        if (cfg.botToken.isBlank() || chatId.isBlank()) return
-        runCatching {
-            tgPost(
-                cfg.botToken,
-                "sendChatAction",
-                JSONObject().put("chat_id", chatId).put("action", action)
-            )
-        }
-    }
+    /** v1.5.0: «печатает…» в Telegram (делегат TelegramApi). */
+    private fun tgTyping(cfg: BotConfig, chatId: String, action: String = "typing") =
+        TelegramApi.tgTyping(cfg, chatId, action)
 
-    /** v1.5.0: редактировать статус-сообщение; removeKeyboard=true убирает кнопки. */
+    /** v1.5.0: редактировать статус-сообщение (делегат TelegramApi). */
     private fun tgEditStatus(
         cfg: BotConfig,
         chatId: String,
         messageId: Long,
         text: String,
         removeKeyboard: Boolean = false,
-    ): Boolean {
-        if (cfg.botToken.isBlank() || chatId.isBlank() || messageId <= 0L) return false
-        val body = JSONObject()
-            .put("chat_id", chatId)
-            .put("message_id", messageId)
-            .put("text", text)
-        if (removeKeyboard) {
-            body.put("reply_markup", JSONObject().put("inline_keyboard", JSONArray()))
-        }
-        return runCatching { tgPost(cfg.botToken, "editMessageText", body) }.isSuccess
-    }
+    ): Boolean = TelegramApi.tgEditStatus(cfg, chatId, messageId, text, removeKeyboard)
 
-    private fun tgDeleteMessage(cfg: BotConfig, chatId: String, messageId: Long) {
-        if (cfg.botToken.isBlank() || chatId.isBlank() || messageId <= 0L) return
-        runCatching {
-            tgPost(
-                cfg.botToken,
-                "deleteMessage",
-                JSONObject().put("chat_id", chatId).put("message_id", messageId)
-            )
-        }
-    }
+    private fun tgDeleteMessage(cfg: BotConfig, chatId: String, messageId: Long) =
+        TelegramApi.tgDeleteMessage(cfg, chatId, messageId)
 
     private fun fmtUptime(ms: Long): String {
         val totalMin = (ms / 60_000L).coerceAtLeast(0L)
