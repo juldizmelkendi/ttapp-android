@@ -12,6 +12,8 @@ import com.personal.tiktokmp3bot.core.common.ScanException
 import com.personal.tiktokmp3bot.telegram.api.TelegramApi
 import com.personal.tiktokmp3bot.ingest.resolver.TikTokCookieJar
 import com.personal.tiktokmp3bot.ingest.probe.VideoUrlProbe
+import com.personal.tiktokmp3bot.ingest.sources.TikwmSource
+import com.personal.tiktokmp3bot.ingest.sources.TikTokWebSource
 import com.personal.tiktokmp3bot.R
 import com.personal.tiktokmp3bot.BuildConfig
 
@@ -508,27 +510,8 @@ class BotEngine(private val ctx: Context) {
         return listOf("limit", "1 request", "429", "too many", "rate", "busy").any { low.contains(it) }
     }
 
-    private fun parseTikwmData(rawBody: String, httpCode: Int): JSONObject {
-        if (httpCode == 429) throw RuntimeException("HTTP 429 rate limit")
-        if (httpCode == 403) throw RuntimeException("HTTP 403 (блокировка/Cloudflare)")
-        val trimmed = rawBody.trim()
-        if (trimmed.startsWith("<")) {
-            throw RuntimeException("вернул HTML вместо JSON (блокировка/Cloudflare, HTTP $httpCode)")
-        }
-        val root = try {
-            JSONObject(trimmed)
-        } catch (e: Throwable) {
-            throw RuntimeException("некорректный ответ сервера: ${trimmed.take(80)}")
-        }
-        if (root.optInt("code", -1) != 0) {
-            throw RuntimeException("ошибка API: ${root.optString("msg", "code ${root.optInt("code", -1)}")}")
-        }
-        val data = root.optJSONObject("data") ?: throw RuntimeException("пустой ответ API")
-        val mi = data.optJSONObject("music_info")
-        val audio = data.optString("music").ifBlank { mi?.optString("play") ?: "" }
-        if (audio.isBlank()) throw RuntimeException("в ответе нет ссылки на звук")
-        return data
-    }
+    private fun parseTikwmData(rawBody: String, httpCode: Int): JSONObject =
+        TikwmSource.parseTikwmData(rawBody, httpCode)
 
     private fun fetchTikwmHost(host: String, url: String, jobId: String, maxAttempts: Int): JSONObject {
         val encoded = URLEncoder.encode(url, "UTF-8")
@@ -623,34 +606,8 @@ class BotEngine(private val ctx: Context) {
     }
 
     /** v1.4.4: все кандидаты на видео. Прямые CDN из bitrateInfo — первыми: playAddr (aweme/v1/play) почти всегда 403. */
-    private fun extractTikTokVideoPlayUrls(video: JSONObject?): List<String> {
-        if (video == null) return emptyList()
-        val out = linkedSetOf<String>()
-        val infos = video.optJSONArray("bitrateInfo")
-        if (infos != null) {
-            val h264 = linkedSetOf<String>()
-            val other = linkedSetOf<String>()
-            for (i in 0 until infos.length()) {
-                val info = infos.optJSONObject(i) ?: continue
-                val codec = info.optString("CodecType", "").lowercase(Locale.US)
-                val isHevc = codec.contains("h265") || codec.contains("hevc") || codec.contains("bytevc1") || codec.contains("265")
-                val playAddr = info.optJSONObject("PlayAddr") ?: continue
-                val urls = playAddr.optJSONArray("UrlList") ?: continue
-                val target = if (isHevc) other else h264
-                for (j in 0 until urls.length()) {
-                    val u = urls.optString(j, "").trim()
-                    if (u.startsWith("http")) target.add(u)
-                }
-            }
-            out.addAll(h264)
-            out.addAll(other)
-        }
-        for (k in listOf("playAddr", "downloadAddr", "playApi", "downloadAddrH265", "playAddrH265")) {
-            val u = video.optString(k, "").trim()
-            if (u.startsWith("http")) out.add(u)
-        }
-        return out.toList()
-    }
+    private fun extractTikTokVideoPlayUrls(video: JSONObject?): List<String> =
+        TikTokWebSource.extractTikTokVideoPlayUrls(video)
 
     /** v1.3 fallback: self-hosted cobalt (audio) + TikTok oEmbed for metadata. */
     private fun fetchViaCobalt(url: String, jobId: String, cfg: BotConfig): JSONObject {
