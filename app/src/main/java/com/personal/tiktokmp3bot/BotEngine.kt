@@ -217,12 +217,6 @@ class BotEngine(private val ctx: Context) {
     private fun isLikelyGenericMatch(artist: String, title: String): Boolean =
         RecognitionMatching.isLikelyGenericMatch(artist, title)
 
-    private fun titlesMatch(a: String, b: String): Boolean =
-        RecognitionMatching.titlesMatch(a, b)
-
-    private fun normTitle(s: String): String =
-        RecognitionMatching.normTitle(s)
-
     private fun fetchOfficialDurationSec(artist: String, title: String): Int =
         DurationLookup.fetchOfficialDurationSec(client, artist, title)
 
@@ -798,7 +792,9 @@ class BotEngine(private val ctx: Context) {
             }
             if (fresh.audioUrl.isBlank()) throw RuntimeException("no audio url")
 
-            var title = fresh.title.ifBlank { "TikTok Audio" }
+            // v1.9.4: старые пункты очереди с локализованной меткой оригинала не считаем треком
+            val isOriginalSound = fresh.musicOriginal || RecognitionMatching.isOriginalSoundTitle(fresh.title)
+            var title = if (RecognitionMatching.isOriginalSoundTitle(fresh.title)) "TikTok Audio" else fresh.title.ifBlank { "TikTok Audio" }
             var artist = fresh.artist.ifBlank { "TikTok" }
             var album = fresh.album
             var coverUrl = fresh.coverUrl
@@ -861,8 +857,7 @@ class BotEngine(private val ctx: Context) {
                     }
 
                     // v1.9.4: единая логика выбора результата (recognize/RecognitionSelector)
-                    val tikTokOriginal = fresh.musicOriginal || fresh.title.isBlank() ||
-                        RecognitionMatching.isOriginalSoundTitle(fresh.title)
+                    val tikTokOriginal = isOriginalSound || fresh.title.isBlank()
                     val sel = RecognitionSelector.select(shazamRec, auddRec, fresh.title, tikTokOriginal)
                     val rec = sel.chosen
 
@@ -917,7 +912,7 @@ class BotEngine(private val ctx: Context) {
                     }
                 }
 
-                if (fresh.musicOriginal && officialSec <= 0) {
+                if (isOriginalSound && officialSec <= 0) {
                     officialSec = if (fresh.officialDurationSec > 0) fresh.officialDurationSec else fresh.durationSec
                 }
 
@@ -941,7 +936,7 @@ class BotEngine(private val ctx: Context) {
                 }
 
                 // Fallback: если трек не распознан, но есть метаданные TikTok — пробуем найти полную версию по ним
-                if (!fullStageCalled && !fresh.musicOriginal && cfg.findFullTrack && !fresh.recognized &&
+                if (!fullStageCalled && !isOriginalSound && cfg.findFullTrack && !fresh.recognized &&
                     artist.isNotBlank() && title.isNotBlank() && !title.equals("TikTok Audio", ignoreCase = true)) {
                     if (officialSec <= 0) officialSec = fetchOfficialDurationSec(artist, title)
                     val tikTokHasFull = officialSec > 0 && fresh.durationSec > 0 && fresh.durationSec >= officialSec - 6
