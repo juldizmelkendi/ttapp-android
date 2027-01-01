@@ -33,9 +33,9 @@ data class FullTrackOutcome(
 )
 
 /**
- * v1.3 Full-track pipeline: parallel search across sources, per-source status,
+ * v1.4 Full-track pipeline: parallel search across sources, per-source status,
  * verification by artist/title, remix filter and official iTunes duration.
- * Sources: zaycev, musify, hitmo, soundcloud, archive, cobalt (YouTube via cobalt).
+ * Sources: zaycev, soundcloud, archive, musify, piped (YouTube), cobalt (YouTube via cobalt).
  */
 object FullTrackFinder {
     private const val UA =
@@ -47,7 +47,17 @@ object FullTrackFinder {
     private const val DURATION_TOLERANCE_SEC = 6
     private const val SEARCH_TIMEOUT_SEC = 25L
     private const val DOWNLOAD_TIMEOUT_SEC = 45L
-    private val SOURCE_ORDER = listOf("zaycev", "soundcloud", "archive", "musify", "hitmo", "cobalt")
+    private val SOURCE_ORDER = listOf("zaycev", "soundcloud", "archive", "musify", "piped", "cobalt")
+
+    // Public Piped API instances (YouTube): each is tried in order until one answers.
+    private val PIPED_INSTANCES = listOf(
+        "https://api.piped.private.coffee",
+        "https://pipedapi.ducks.party",
+        "https://pipedapi.kavin.rocks",
+        "https://pipedapi.adminforge.de",
+        "https://pipedapi.reallyaweso.me",
+        "https://pipedapi.leptons.xyz",
+    )
 
     private val jsonType = "application/json; charset=utf-8".toMediaType()
     private val http = OkHttpClient.Builder()
@@ -169,9 +179,9 @@ object FullTrackFinder {
     ): List<Candidate> = when (source) {
         "zaycev" -> searchZaycev(artist, title)
         "musify" -> searchMusify(artist, title)
-        "hitmo" -> searchHitmo(artist, title)
         "soundcloud" -> searchSoundcloud(artist, title)
         "archive" -> searchArchive(artist, title)
+        "piped" -> searchPiped(artist, title)
         "cobalt" -> searchYouTube(artist, title)
         else -> emptyList()
     }
@@ -185,10 +195,10 @@ object FullTrackFinder {
         cobaltApiKey: String,
     ): Pair<File, String>? = when (source) {
         "zaycev" -> downloadZaycev(ctx, c, jobId)
-        "musify" -> downloadGeneric(ctx, "musify", c, jobId)
-        "hitmo" -> downloadGeneric(ctx, "hitmo", c, jobId)
+        "musify" -> downloadMusify(ctx, c, jobId)
         "soundcloud" -> downloadSoundcloud(ctx, c, jobId)
         "archive" -> downloadToTemp(ctx, c.url, jobId, "archive")
+        "piped" -> downloadPiped(ctx, c, jobId)
         "cobalt" -> downloadCobalt(ctx, c, jobId, cobaltApiUrl, cobaltApiKey)
         else -> null
     }
@@ -318,54 +328,83 @@ object FullTrackFinder {
         return downloadToTemp(ctx, cdnUrl, jobId, "zaycev")
     }
 
-    // ── Musify / Hitmo: best-effort HTML (anti-bot may block; graceful fallback) ──
+    // ── Musify: HTML search (searchText=) + direct /track/dl/{id}/{slug}.mp3 ──
 
-    private fun searchMusify(artist: String, title: String): List<Candidate> =
-        searchHtml(
-            "https://musify.club/search?text=" + encode("$artist $title".trim()),
-            Regex("""href="(/track/(\d+)[^"]*)"[^>]*>([^<]{2,120})</a>"""),
+    private fun searchMusify(artist: String, title: String): List<Candidate> {
+        val url = "https://musify.club/search?searchText=" + encode("$artist $title".trim())
+        val html = getText(
+            url,
+            ua = BROWSER_UA,
+            extraHeaders = mapOf("Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"),
         )
-
-    private fun searchHitmo(artist: String, title: String): List<Candidate> =
-        searchHtml(
-            "https://hitmo.me/search?q=" + encode("$artist $title".trim()),
-            Regex("""href="(/(?:song|track)/(\d+)[^"]*)"[^>]*>([^<]{2,120})</a>"""),
-        )
-
-    private fun searchHtml(url: String, anchorRe: Regex): List<Candidate> {
-        val html = getText(url, extraHeaders = mapOf("Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"))
-        if (!html.contains("<html", ignoreCase = true) && html.contains("captcha", ignoreCase = true)) {
-            throw HttpError(403, "антибот-проверка")
-        }
         val out = mutableListOf<Candidate>()
         val seen = HashSet<String>()
-        for (m in anchorRe.findAll(html)) {
+        // Main results list: <a itemprop="url" href="/track/{slug}-{id}">Title</a> ... tracklist__artist data-duration="MM:SS"> <a>Artist</a>
+        val rowRe = Regex("""<a itemprop="url" href="/track/([a-z0-9-]+)-(\d+)"[^>]*>([^<]+)</a>[\s\S]{0,300}?tracklist__artist" data-duration="([0-9:]+)">\s*<a[^>]*>([^<]*)</a>""")
+        for (m in rowRe.findAll(html)) {
+            val slug = m.groupValues[1]
             val id = m.groupValues[2]
             if (!seen.add(id)) continue
-            val name = m.groupValues[3]
-                .replace("&amp;", "&").replace("&#39;", "'").replace("&quot;", "\"")
-                .trim()
-            val parts = name.split(" - ", limit = 2)
-            val (a, t) = if (parts.size == 2) parts[0].trim() to parts[1].trim() else "" to name
+            val t = unescapeHtml(m.groupValues[3]).trim()
             if (t.isBlank()) continue
-            out.add(Candidate(id, a, t, 0, 0, true))
+            val a = unescapeHtml(m.groupValues[5]).trim()
+            out.add(
+                Candidate(
+                    id = id,
+                    artist = a,
+                    title = t,
+                    durationSec = parseDur(m.groupValues[4]),
+                    bitrate = 0,
+                    downloadEnabled = true,
+                    url = "https://musify.club/track/$slug-$id",
+                    extra = slug,
+                )
+            )
+        }
+        val cardRe = Regex("""<a\b[^>]*?href="/track/([a-z0-9-]+)-(\d+)"[^>]*>([\s\S]{0,1500}?)</a>""")
+        val titleRe = Regex("""text-text-primary truncate">\s*([^<]+?)\s*<""")
+        val mutedRe = Regex("""block text-xs text-text-muted truncate">\s*([^<]+?)\s*<""")
+        for (m in cardRe.findAll(html)) {
+            val slug = m.groupValues[1]
+            val id = m.groupValues[2]
+            if (!seen.add(id)) continue
+            val tag = m.value.substringBefore('>')
+            val attrTitle = Regex("""\btitle="([^"]+)"""").find(tag)?.groupValues?.get(1) ?: ""
+            val inner = m.groupValues[3]
+            val t = unescapeHtml(titleRe.find(inner)?.groupValues?.get(1)?.trim().orEmpty())
+                .ifBlank { unescapeHtml(attrTitle).trim() }
+            if (t.isBlank()) continue
+            val muted = mutedRe.findAll(inner).map { it.groupValues[1].trim() }.toList()
+            val a = unescapeHtml(muted.getOrNull(1) ?: "").trim()
+            out.add(
+                Candidate(
+                    id = id,
+                    artist = a,
+                    title = t,
+                    durationSec = 0,
+                    bitrate = 0,
+                    downloadEnabled = true,
+                    url = "https://musify.club/track/$slug-$id",
+                    extra = slug,
+                )
+            )
         }
         return out
     }
 
-    private fun downloadGeneric(ctx: Context, source: String, c: Candidate, jobId: String): Pair<File, String>? {
-        val patterns = when (source) {
-            "musify" -> listOf(
-                "https://musify.club/track/dl/${c.id}",
-                "https://musify.club/track/download/${c.id}",
-            )
-            else -> listOf(
-                "https://hitmo.me/song/dl/${c.id}",
-                "https://hitmo.me/track/dl/${c.id}",
-            )
+    private fun unescapeHtml(s: String): String = s
+        .replace("&amp;", "&").replace("&#39;", "'").replace("&quot;", "\"").replace("&lt;", "<").replace("&gt;", ">")
+
+    private fun downloadMusify(ctx: Context, c: Candidate, jobId: String): Pair<File, String>? {
+        val patterns = mutableListOf<String>()
+        if (c.extra.isNotBlank()) {
+            patterns.add("https://musify.club/track/dl/${c.id}/${encode(c.extra)}.mp3")
         }
+        patterns.add("https://musify.club/track/dl/${c.id}")
         for (url in patterns) {
-            val res = runCatching { downloadToTemp(ctx, url, jobId, source) }.getOrNull()
+            val res = runCatching {
+                downloadToTemp(ctx, url, jobId, "musify", mapOf("Referer" to "https://musify.club/"))
+            }.getOrNull()
             if (res != null) return res
         }
         return null
@@ -376,9 +415,10 @@ object FullTrackFinder {
     private fun soundcloudClientId(): String {
         val cached = scClientIdCache
         if (cached.isNotBlank()) return cached
-        val html = getText("https://soundcloud.com/")
-        val scripts = Regex("""https://a-v2\.sndcdn\.com/assets/[^"'\s]+\.js""")
-            .findAll(html).map { it.value }.distinct().take(10).toList()
+        // Desktop UA: the mobile page (m.soundcloud.com) has no a-v2 assets with client_id
+        val html = getText("https://soundcloud.com/", ua = BROWSER_UA)
+        val scripts = Regex("""https://(?:a-v2|m)\.sndcdn\.com/assets/[^"'\s]+\.js""")
+            .findAll(html).map { it.value }.distinct().take(20).toList()
         for (s in scripts) {
             val js = runCatching { getText(s) }.getOrNull() ?: continue
             val m = Regex("client_id\\s*[:=]\\s*\"([A-Za-z0-9]{32})\"").find(js)
@@ -494,6 +534,93 @@ object FullTrackFinder {
         return out
     }
 
+    // ── Piped (YouTube): public API instances, audio stream without transcoding ──
+
+    private fun searchPiped(artist: String, title: String): List<Candidate> {
+        val q = encode("$artist $title".trim())
+        var lastErr = ""
+        for (base in PIPED_INSTANCES) {
+            try {
+                val raw = getText(
+                    "$base/search?q=$q&filter=videos",
+                    ua = BROWSER_UA,
+                    extraHeaders = mapOf("Accept" to "application/json"),
+                )
+                val items = JSONObject(raw).optJSONArray("items") ?: continue
+                val out = mutableListOf<Candidate>()
+                for (i in 0 until items.length()) {
+                    val it = items.optJSONObject(i) ?: continue
+                    val url = it.optString("url")
+                    val vid = Regex("""[?&]v=([A-Za-z0-9_-]{11})""").find(url)?.groupValues?.get(1) ?: continue
+                    val t = it.optString("title").trim()
+                    if (t.isBlank()) continue
+                    out.add(
+                        Candidate(
+                            id = vid,
+                            artist = it.optString("uploaderName"),
+                            title = t,
+                            durationSec = it.optInt("duration", 0),
+                            bitrate = 0,
+                            downloadEnabled = true,
+                            url = "https://www.youtube.com/watch?v=$vid",
+                            extra = base,
+                            yt = true,
+                        )
+                    )
+                }
+                if (out.isNotEmpty()) return out
+            } catch (e: Throwable) {
+                lastErr = e.message?.take(60) ?: e.javaClass.simpleName
+            }
+        }
+        if (lastErr.isNotBlank()) throw RuntimeException("piped: недоступен ($lastErr)")
+        return emptyList()
+    }
+
+    private fun downloadPiped(ctx: Context, c: Candidate, jobId: String): Pair<File, String>? {
+        val base = c.extra
+        val raw = getText(
+            "$base/streams/${c.id}",
+            ua = BROWSER_UA,
+            extraHeaders = mapOf("Accept" to "application/json"),
+        )
+        val root = JSONObject(raw)
+        if (root.optString("error").isNotBlank()) {
+            throw RuntimeException("piped: ${root.optString("error").take(60)}")
+        }
+        val streams = root.optJSONArray("audioStreams") ?: return null
+        var best: JSONObject? = null
+        var bestScore = -1
+        for (i in 0 until streams.length()) {
+            val s = streams.optJSONObject(i) ?: continue
+            val u = s.optString("url")
+            if (u.isBlank()) continue
+            val mime = s.optString("mimeType").lowercase(Locale.US)
+            val br = s.optInt("bitrate", 0)
+            val kindScore = when {
+                mime.contains("audio/mp4") -> 2
+                mime.contains("audio/webm") -> 1
+                else -> 0
+            }
+            val score = kindScore * 1_000_000 + br
+            if (score > bestScore) {
+                bestScore = score
+                best = s
+            }
+        }
+        val url = best?.optString("url").orEmpty()
+        if (url.isBlank()) return null
+        val mime = best?.optString("mimeType") ?: ""
+        val headers = mapOf(
+            "Accept" to "*/*",
+            "Origin" to "https://www.youtube.com",
+        )
+        val res = downloadToTemp(ctx, url, jobId, "piped", headers, acceptAnyAudio = true)
+            ?: return null
+        BotState.log("[#" + jobId + "] Piped: скачано аудио YouTube (" + mime + ")")
+        return res
+    }
+
     // ── Cobalt (YouTube → MP3) + YouTube search scrape ──────────────────────
 
     private fun searchYouTube(artist: String, title: String): List<Candidate> {
@@ -597,6 +724,7 @@ object FullTrackFinder {
         jobId: String,
         source: String,
         headers: Map<String, String> = emptyMap(),
+        acceptAnyAudio: Boolean = false,
     ): Pair<File, String>? {
         val dir = File(ctx.cacheDir, "full").apply { mkdirs() }
         val tmp = File(dir, "full_${jobId}_$source.mp3")
@@ -629,12 +757,27 @@ object FullTrackFinder {
                 tmp.delete()
                 return null
             }
-            if (!looksLikeMp3(tmp)) {
+            if (!looksLikeMp3(tmp) && !(acceptAnyAudio && looksLikeAudio(tmp))) {
                 tmp.delete()
                 return null
             }
             return tmp to md.digest().joinToString("") { "%02x".format(it) }
         }
+    }
+
+    private fun looksLikeAudio(file: File): Boolean {
+        return runCatching {
+            FileInputStream(file).use { input ->
+                val head = ByteArray(4)
+                val n = input.read(head)
+                if (n < 4) return false
+                // M4A/MP4: "....ftyp"
+                if (head[0] == 0.toByte() && head[1] == 0.toByte() && head[2] == 0.toByte() && head[3] == 'f'.code.toByte()) return true
+                // WebM/Matroska: EBML header 0x1A45DFA3
+                if ((head[0].toInt() and 0xFF) == 0x1A && (head[1].toInt() and 0xFF) == 0x45 && (head[2].toInt() and 0xFF) == 0xDF && (head[3].toInt() and 0xFF) == 0xA3) return true
+                (head[0].toInt() and 0xFF) == 0xFF && (head[1].toInt() and 0xE0) == 0xE0
+            }
+        }.getOrDefault(false)
     }
 
     private fun looksLikeMp3(file: File): Boolean {
