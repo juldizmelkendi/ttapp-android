@@ -284,13 +284,17 @@ class MainActivity : AppCompatActivity() {
                 } else {
                     val first = peers.first()
                     val existing = LanSyncClient.loadPeer(this@MainActivity)
-                    val prefill = "tiktokmp3://pair?host=${first.host}&port=${first.port}&token=${existing.token}&name=${Uri.encode(first.deviceName)}&id=${Uri.encode(first.deviceId)}"
+                    // Almanac F10: never send an existing token to an unverified deviceId
+                    val samePairedDevice = existing.deviceId.isNotBlank() && first.deviceId == existing.deviceId
+                    val safeToken = if (samePairedDevice) existing.token else ""
+                    val prefill = "tiktokmp3://pair?host=${first.host}&port=${first.port}&token=${safeToken}&name=${Uri.encode(first.deviceName)}&id=${Uri.encode(first.deviceId)}"
                     b.lanPairInput.setText(prefill)
-                    Toast.makeText(
-                        this@MainActivity,
-                        "Найден ПК: ${first.deviceName} (${first.host}:${first.port}). Вставь токен и нажми «Подключить».",
-                        Toast.LENGTH_LONG
-                    ).show()
+                    val hint = if (samePairedDevice) {
+                        "Найден твой ПК: ${first.deviceName} (${first.host}:${first.port}). Нажми «Подключить»."
+                    } else {
+                        "Найден новый ПК: ${first.deviceName} (${first.host}:${first.port}). Вставь токен с ПК и нажми «Подключить»."
+                    }
+                    Toast.makeText(this@MainActivity, hint, Toast.LENGTH_LONG).show()
                 }
             }
         }
@@ -355,9 +359,17 @@ class MainActivity : AppCompatActivity() {
         }
         b.lanTakeBotBtn.setOnClickListener {
             lifecycleScope.launch {
-                LanSyncClient.takeBotFromPc(this@MainActivity)
-                ensureNotifAndStart()
-                Toast.makeText(this@MainActivity, "Возвращаю бота на телефон", Toast.LENGTH_SHORT).show()
+                val res = LanSyncClient.takeBotFromPc(this@MainActivity)
+                if (res.isSuccess) {
+                    ensureNotifAndStart()
+                    Toast.makeText(this@MainActivity, "Возвращаю бота на телефон", Toast.LENGTH_SHORT).show()
+                } else {
+                    Toast.makeText(
+                        this@MainActivity,
+                        "ПК не подтвердил остановку бота — не запускаю на телефоне (защита от 409)",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
             }
         }
         b.lanPushConfigBtn.setOnClickListener {

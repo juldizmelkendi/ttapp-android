@@ -1,26 +1,43 @@
-# AS-IS (v1.9.1) — краткая карта
+# AS-IS (v1.9.2) — краткая карта
 
-Полный тирдаун: docs/ALMANAC.md (часть I). Здесь — сводка.
+Полный тирдаун: docs/ALMANAC.md (часть I). Здесь — актуальная сводка на `v1.9.2`.
 
 ## Модули
-- BotEngine.kt (root, 2024) — god-class, ~21 кластер ответственности.
-- MainActivity.kt (ui, 1298) — god-activity.
-- FullTrackFinder.kt (network, 921) — 7 источников [scope: изоляция, не расширение].
-- LanSyncClient.kt (sync, 469) — LAN-протокол.
-- BotForegroundService.kt (service, 350) — per-user FIFO, at-least-once.
-- QueueStore.kt (core, 297) — QueueItem 38 полей, LWW-merge.
-- Прочие: AppUpdater, UserStore, BotState, VideoTextRecognizer (ML Kit OCR),
-  TrackRecorder, SecurePrefs, BotConfig, UiFeedback, ShazamNative, lib.rs.
+- `BotEngine.kt` (root, 1357) — оркестратор очереди, Telegram-хендлеров и фолбэков (сокращён с 2024 → 1473 → 1357).
+- `MainActivity.kt` (ui, 1297) — основной экран настроек, очереди и LAN-синхронизации.
+- `FullTrackFinder.kt` (network, 921) — 7 источников [scope: изоляция, не расширение].
+- `LanSyncClient.kt` (sync, 471) — LAN-протокол (`takeBotFromPc` ждёт подтверждение `bot_stop`).
+- `BotForegroundService.kt` (service, 350) — per-user FIFO, at-least-once.
+- `BootReceiver.kt` (service) — автозапуск после перезагрузки при `autoStart = true`.
+- `QueueStore.kt` (core, 297) — `QueueItem` 38 полей, LWW-merge.
+- Вынесенные пакеты:
+  - `core/common/` — `ErrorCatalog`, `Format`, `ScanException` (+ тесты).
+  - `ingest/limiter/` — `TikTokRateLimiter` (`RateLimiterTest`).
+  - `ingest/probe/` — `VideoUrlProbe`.
+  - `ingest/resolver/` — `TikTokCookieJar`, `ShortUrlResolver` (`ShortUrlResolverTest`).
+  - `ingest/sources/` — `TikwmSource`, `TikTokWebSource`, `CobaltSource` (`SourceParsersTest`, `CobaltSourceTest`).
+  - `media/` — `Downloader`, `FileSaver` (+ тесты).
+  - `recognize/` — `AudioSampler`, `DurationLookup`, `RecognitionEngines`, `RecognitionMatching` (+ тесты).
+  - `telegram/` — `TelegramApi`, `TypingHeartbeat`, `MessageCleanup`, `MenuBuilder`, `ButtonsBuilder`, `StatusTextBuilder` (+ тесты).
+- Прочие: `AppUpdater`, `UserStore`, `BotState`, `VideoTextRecognizer` (ML Kit OCR + `TikTokCookieJar`/`Referer`), `TrackRecorder`, `SecurePrefs`, `BotConfig`, `UiFeedback`, `ShazamNative`, `lib.rs`.
 
-## Ключевые находки
-- God-классы; wildcard-импорты; BotEngine в корне.
-- Thread.sleep в троттлинге; «тихие» отказы; нет Result/ErrorCatalog.
-- Приём не мгновенный; нет per-item статуса/зачистки; typing без heartbeat.
-- AUDD-токен в BuildConfig (публичный APK); cleartext глобально; UDP-discovery без auth.
-- continue-on-error у cargo-ndk; debug-подпись; нет тестов/lint/SAST/STE.
-- APK ~52 МБ (ML Kit bundled).
+## Закрытые находки (`v1.9.1`–`v1.9.2`)
+- **F9**: явный `cleartextTrafficPermitted="false"` для всех внешних доменов в `network_security_config.xml`.
+- **F10**: UDP-discovery не подставляет существующий токен для нового/неподтверждённого `deviceId`.
+- **F11**: `continue-on-error` снят с `cargo-ndk` в CI.
+- **F16**: телефон не запускает polling, если `bot_stop` на ПК не подтверждён (защита от `409 Conflict`).
+- **F17**: добавлен `RECEIVE_BOOT_COMPLETED` и `BootReceiver`.
+- **OCR / F2**: `VideoTextRecognizer` использует `TikTokCookieJar.shared` и `Referer` для TikTok CDN; убраны wildcard-импорты.
+- **Тесты**: 15 JVM-тест-файлов в `app/src/test/`.
+- **STE-доки**: 8 модулей в `docs/en/modules/`.
+
+## Открытые находки
+- God-файлы: `BotEngine.kt` (1357), `MainActivity.kt` (1297), `activity_main.xml` (1580).
+- Wildcard-импорты в старых модулях (`F2`).
+- `Thread.sleep` в retry-ветке `fetchTikwmHost` (`F3`).
+- `assembleDebug` в CI без release keystore (`F12`), bundled ML Kit ~52 МБ (`F14`), `security-crypto:1.1.0-alpha06` (`F15`).
 
 ## Контракты
-- QueueItem: 38 полей, camelCase, паритет с Windows.
-- QueueStatus: QUEUED/WORKING/DONE/ERROR.
-- LAN API: 17845 (X-Sync-Token), 17846 (UDP discovery); ping/queue/sync/config/blobs/command.
+- `QueueItem`: 38 полей, camelCase, паритет с Windows.
+- `QueueStatus`: `QUEUED` / `WORKING` / `DONE` / `ERROR`.
+- LAN API: `17845` (`X-Sync-Token`), `17846` (UDP discovery); `ping`/`queue`/`sync`/`config`/`blobs`/`command`.

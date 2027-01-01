@@ -1,14 +1,5 @@
 package com.personal.tiktokmp3bot.network
 
-import com.personal.tiktokmp3bot.*
-import com.personal.tiktokmp3bot.core.*
-import com.personal.tiktokmp3bot.network.*
-import com.personal.tiktokmp3bot.sync.*
-import com.personal.tiktokmp3bot.service.*
-import com.personal.tiktokmp3bot.ui.*
-import com.personal.tiktokmp3bot.R
-import com.personal.tiktokmp3bot.BuildConfig
-
 import android.content.Context
 import android.graphics.Bitmap
 import android.media.MediaMetadataRetriever
@@ -16,6 +7,9 @@ import com.google.android.gms.tasks.Tasks
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+import com.personal.tiktokmp3bot.core.BotState
+import com.personal.tiktokmp3bot.ingest.probe.VideoUrlProbe
+import com.personal.tiktokmp3bot.ingest.resolver.TikTokCookieJar
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
@@ -28,10 +22,17 @@ import java.util.concurrent.TimeUnit
  *
  * v1.9.1: сначала скачиваем видео во временный файл. MediaMetadataRetriever.setDataSource(url)
  * часто падает на CDN TikTok с status = 0x80000000, поэтому работаем только с локальным файлом.
+ *
+ * v1.9.2: подключён общий TikTokCookieJar.shared и заголовок Referer для TikTok CDN
+ * (исправляет HTTP 403 при скачивании видео для OCR); убраны wildcard-импорты.
  */
 object VideoTextRecognizer {
     private const val MAX_BYTES = 24L * 1024L * 1024L
+    private const val USER_AGENT =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
     private val http = OkHttpClient.Builder()
+        .cookieJar(TikTokCookieJar.shared)
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)
         .build()
@@ -86,7 +87,13 @@ object VideoTextRecognizer {
             val out = File(dir, "video_${jobId}.mp4")
             val req = Request.Builder()
                 .url(url)
-                .header("User-Agent", "Mozilla/5.0")
+                .header("User-Agent", USER_AGENT)
+                .header("Accept", "*/*")
+                .apply {
+                    if (VideoUrlProbe.isTikTokCdnUrl(url)) {
+                        header("Referer", "https://www.tiktok.com/")
+                    }
+                }
                 .get()
                 .build()
             http.newCall(req).execute().use { resp ->

@@ -15,11 +15,16 @@ import com.personal.tiktokmp3bot.core.common.ScanException
 import com.personal.tiktokmp3bot.telegram.api.TelegramApi
 import com.personal.tiktokmp3bot.telegram.action.TypingHeartbeat
 import com.personal.tiktokmp3bot.telegram.incoming.MessageCleanup
+import com.personal.tiktokmp3bot.telegram.render.ButtonsBuilder
 import com.personal.tiktokmp3bot.telegram.render.MenuBuilder
+import com.personal.tiktokmp3bot.telegram.render.StatusTextBuilder
 import com.personal.tiktokmp3bot.media.Downloader
 import com.personal.tiktokmp3bot.media.FileSaver
+import com.personal.tiktokmp3bot.ingest.limiter.TikTokRateLimiter
+import com.personal.tiktokmp3bot.ingest.resolver.ShortUrlResolver
 import com.personal.tiktokmp3bot.ingest.resolver.TikTokCookieJar
 import com.personal.tiktokmp3bot.ingest.probe.VideoUrlProbe
+import com.personal.tiktokmp3bot.ingest.sources.CobaltSource
 import com.personal.tiktokmp3bot.ingest.sources.TikwmSource
 import com.personal.tiktokmp3bot.ingest.sources.TikTokWebSource
 import com.personal.tiktokmp3bot.R
@@ -46,8 +51,6 @@ import java.util.Date
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicInteger
-import java.util.concurrent.atomic.AtomicLong
 
 data class TrackRecognition(
     val source: String,
@@ -78,81 +81,28 @@ class BotEngine(private val ctx: Context) {
     private val recognitionEngines by lazy { RecognitionEngines(client) }
     private val tiktokRegex = Regex("https?://(?:[a-z0-9-]+\\.)*tiktok\\.com/[^\\s<>\\\"']+", RegexOption.IGNORE_CASE)
 
-    // v1.5.0: быстрый, но безопасный темп: tikwm ~1.2/с (лимит API ~1 req/s), TikTok web ~2/с
-    private val tikTokPaceLock = Any()
-    private var lastTikTokNetMs = 0L
-    private val tikwmPaceLock = Any()
-    private var lastTikwmNetMs = 0L
-    private val rnd = java.util.Random()
-    private val resolveCache = java.util.Collections.synchronizedMap(HashMap<String, String>())
+    // v1.9.2: темп и адаптивный backoff вынесены в ingest/limiter/TikTokRateLimiter
+    private val rateLimiter = TikTokRateLimiter()
 
-    // v1.5.0: адаптивный кулдаун tikwm: 30с -> 60с -> 120с -> 300с (макс), сброс после успеха
-    private val tikwmCooldownUntilMs = AtomicLong(0L)
-    private val tikwmStrikes = AtomicInteger(0)
-    private val TIKWM_BACKOFF_BASE_MS = 30_000L
-    private val TIKWM_BACKOFF_MAX_MS = 5 * 60_000L
-
-    private fun paceTikTok() {
-        synchronized(tikTokPaceLock) {
-            val waitMs = (1500L + rnd.nextInt(1000)) - (System.currentTimeMillis() - lastTikTokNetMs)
-            if (waitMs > 0) Thread.sleep(waitMs)
-            lastTikTokNetMs = System.currentTimeMillis()
-        }
-    }
-
-    private fun paceTikwm() {
-        synchronized(tikwmPaceLock) {
-            val waitMs = (1100L + rnd.nextInt(300)) - (System.currentTimeMillis() - lastTikwmNetMs)
-            if (waitMs > 0) Thread.sleep(waitMs)
-            lastTikwmNetMs = System.currentTimeMillis()
-        }
-    }
-
-    private fun resetTikwmBackoff() {
-        tikwmStrikes.set(0)
-        tikwmCooldownUntilMs.set(0L)
-    }
+    private fun paceTikTok() = rateLimiter.paceTikTok()
+    private fun paceTikwm() = rateLimiter.paceTikwm()
+    private fun resetTikwmBackoff() = rateLimiter.resetTikwmBackoff()
 
     private fun noteTikwmBlocked(jobId: String, msg: String) {
-        val strikes = tikwmStrikes.incrementAndGet().coerceAtMost(5)
-        val backoffMs = minOf(TIKWM_BACKOFF_BASE_MS shl (strikes - 1), TIKWM_BACKOFF_MAX_MS)
-        tikwmCooldownUntilMs.set(System.currentTimeMillis() + backoffMs)
+        val (strikes, backoffMs) = rateLimiter.noteTikwmBlocked()
         BotState.log("[#$jobId] tikwm блокирует ($msg) — пауза ${backoffMs / 1000}с (попытка $strikes)")
     }
 
-    private fun isTikTokBlockMsg(msg: String): Boolean {
-        val low = msg.lowercase(Locale.US)
-        return listOf("403", "cloudflare", "блокиров", "captcha", "проверк", "429", "rate limit").any { low.contains(it) }
-    }
+    private fun isTikTokBlockMsg(msg: String): Boolean = TikTokRateLimiter.isTikTokBlockMsg(msg)
 
     /** v1.4.1: сокращённые ссылки (vt./vm., /t/CODE/) -> канонический адрес www.tiktok.com/@user/video/ID. */
-    private fun resolveTikTokUrl(url: String, jobId: String): String {
-        val clean = url.trim()
-        resolveCache[clean]?.let { return it }
-        val afterScheme = clean.substringAfter("://", clean).lowercase(Locale.US)
-        val host = afterScheme.substringBefore('/')
-        val path = afterScheme.substringAfter('/', "")
-        val isShort = host.startsWith("vt.") || host.startsWith("vm.") ||
-            path.startsWith("t/") || Regex("^[a-z0-9]{6,12}/?$").matches(path)
-        if (!isShort) return clean
-        val resolved = runCatching {
-            paceTikTok()
-            val req = Request.Builder()
-                .url(clean)
-                .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
-                .head()
-                .build()
-            client.newCall(req).execute().use { resp ->
-                resp.request.url.toString().substringBefore('?').trimEnd('/')
-            }
-        }.getOrNull()
-        if (!resolved.isNullOrBlank() && resolved.contains("/video/") && resolved != clean) {
-            resolveCache[clean] = resolved
-            BotState.log("[#$jobId] Ссылка раскрыта: $resolved")
-            return resolved
-        }
-        return clean
-    }
+    private fun resolveTikTokUrl(url: String, jobId: String): String =
+        ShortUrlResolver.resolve(
+            client = client,
+            url = url,
+            pace = { paceTikTok() },
+            onResolved = { resolved -> BotState.log("[#$jobId] Ссылка раскрыта: $resolved") },
+        )
 
     // AudD circuit breaker перенесён в recognize/RecognitionEngines
 
@@ -184,12 +134,7 @@ class BotEngine(private val ctx: Context) {
     private fun tgDeleteMessage(cfg: BotConfig, chatId: String, messageId: Long) =
         TelegramApi.tgDeleteMessage(cfg, chatId, messageId)
 
-    private fun fmtUptime(ms: Long): String {
-        val totalMin = (ms / 60_000L).coerceAtLeast(0L)
-        val h = totalMin / 60
-        val m = totalMin % 60
-        return if (h > 0) "${h}ч ${m}м" else "${m}м"
-    }
+    private fun fmtUptime(ms: Long): String = StatusTextBuilder.fmtUptime(ms)
 
     // v1.5.0: меню в Telegram вместо команд
     private fun buildMenuText(): String = MenuBuilder.buildMenuText()
@@ -205,30 +150,26 @@ class BotEngine(private val ctx: Context) {
         val globalPending = QueueStore.pendingAll().size
         val uptimeMs = BotState.startedAtMs.value.let { if (it > 0L) System.currentTimeMillis() - it else 0L }
         val time = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
-        return buildString {
-            append("📊 Статус бота\n")
-            append("• Состояние: ").append(if (BotState.running.value) "✅ онлайн" else "⏸ остановлен")
-            append("\n• В очереди: ").append(pending)
-            if (globalPending > pending) append(" (всего у всех: ").append(globalPending).append(")")
-            append("\n• Отправлено MP3: ").append(BotState.sentCount.value)
-            append("\n• Распознано треков: ").append(BotState.recognizedCount.value)
-            append("\n• Сейчас: ").append(BotState.lastActivity.value)
-            if (uptimeMs > 0L) append("\n• В сети: ").append(fmtUptime(uptimeMs))
-            append("\n• Обновлено: ").append(time)
-        }
+        return StatusTextBuilder.buildStatusText(
+            running = BotState.running.value,
+            pending = pending,
+            globalPending = globalPending,
+            sentCount = BotState.sentCount.value,
+            recognizedCount = BotState.recognizedCount.value,
+            lastActivity = BotState.lastActivity.value,
+            uptimeMs = uptimeMs,
+            updatedTime = time,
+        )
     }
 
     private fun buildHelpText(): String = MenuBuilder.buildHelpText()
 
-    private fun buildErrorsText(chatId: String): String {
-        val errors = QueueStore.pendingForChat(chatId).filter { it.status == QueueStatus.ERROR }
-        if (errors.isEmpty()) return "✅ Ошибок нет."
-        val sb = StringBuilder("❌ Ошибки (${errors.size})\n\n")
-        errors.take(20).forEachIndexed { idx, it ->
-            sb.append("${idx + 1}. ${it.tiktokUrl}\n   Причина: ${it.errorNote}\n\n")
-        }
-        return sb.toString().trim()
-    }
+    private fun buildErrorsText(chatId: String): String =
+        StatusTextBuilder.buildErrorsText(
+            QueueStore.pendingForChat(chatId)
+                .filter { it.status == QueueStatus.ERROR }
+                .map { it.tiktokUrl to it.errorNote }
+        )
 
     private fun buildErrorsKeyboard(): JSONObject = MenuBuilder.buildErrorsKeyboard()
 
@@ -336,10 +277,7 @@ class BotEngine(private val ctx: Context) {
     private fun downloadBytes(url: String, maxBytes: Long = 49L * 1024L * 1024L): ByteArray =
         Downloader.downloadBytes(client, url, maxBytes)
 
-    private fun isRateLimitMsg(msg: String): Boolean {
-        val low = msg.lowercase(Locale.US)
-        return listOf("limit", "1 request", "429", "too many", "rate", "busy").any { low.contains(it) }
-    }
+    private fun isRateLimitMsg(msg: String): Boolean = TikTokRateLimiter.isRateLimitMsg(msg)
 
     private fun parseTikwmData(rawBody: String, httpCode: Int): JSONObject =
         TikwmSource.parseTikwmData(rawBody, httpCode)
@@ -445,25 +383,15 @@ class BotEngine(private val ctx: Context) {
         val apiUrl = cfg.cobaltApiUrl.trim()
         if (apiUrl.isBlank()) throw RuntimeException("не настроен (укажи Cobalt URL в настройках)")
         val base = apiUrl.trimEnd('/') + "/"
-        val body = JSONObject()
-            .put("url", url)
-            .put("downloadMode", "audio")
-            .put("audioFormat", "mp3")
-            .put("audioBitrate", "320")
+        val body = CobaltSource.buildRequestBody(url)
         val rb = Request.Builder()
             .url(base)
             .header("Accept", "application/json")
             .header("Content-Type", "application/json")
         if (cfg.cobaltApiKey.isNotBlank()) rb.header("Authorization", "Api-Key ${cfg.cobaltApiKey.trim()}")
         val dlUrl = client.newCall(rb.post(body.toString().toRequestBody(jsonType)).build()).execute().use { resp ->
-            if (!resp.isSuccessful) throw RuntimeException("HTTP ${resp.code}")
-            val root = JSONObject(resp.body?.string() ?: "{}")
-            if (root.optString("status") == "error") {
-                throw RuntimeException(root.optJSONObject("error")?.optString("code") ?: "ошибка cobalt")
-            }
-            root.optString("url")
+            CobaltSource.parseCobaltUrl(resp.body?.string() ?: "", resp.code)
         }
-        if (dlUrl.isBlank()) throw RuntimeException("пустой ответ")
         val oembed = runCatching {
             val enc = URLEncoder.encode(url, "UTF-8")
             val req = Request.Builder()
@@ -473,20 +401,8 @@ class BotEngine(private val ctx: Context) {
                 .build()
             client.newCall(req).execute().use { it.body?.string() ?: "{}" }
         }.getOrNull()?.let { runCatching { JSONObject(it) }.getOrNull() }
-        val title = oembed?.optString("title", "")?.ifBlank { null } ?: "TikTok Audio"
-        val authorName = oembed?.optString("author_name", "") ?: ""
-        val cover = oembed?.optString("thumbnail_url", "") ?: ""
         BotState.log("[#$jobId] Аудио получено через cobalt")
-        return JSONObject()
-            .put("music", dlUrl)
-            .put("duration", 0)
-            .put("cover", cover)
-            .put("title", title)
-            .put("author", JSONObject().put("nickname", authorName))
-            .put(
-                "music_info",
-                JSONObject().put("title", title).put("author", authorName).put("play", dlUrl).put("cover", cover)
-            )
+        return CobaltSource.buildAudioPayload(dlUrl, oembed)
     }
 
     /** v1.4.1: TikTok audio chain с троттлингом: tikwm (2 хоста, пауза после 403) -> прямое TikTok -> cobalt. */
@@ -494,7 +410,7 @@ class BotEngine(private val ctx: Context) {
         val cfg = cfgOverride ?: BotConfig.load(ctx)
         val reasons = mutableListOf<String>()
         val resolved = resolveTikTokUrl(url, jobId)
-        val cooldownLeftSec = ((tikwmCooldownUntilMs.get() - System.currentTimeMillis()) / 1000).coerceAtLeast(0)
+        val cooldownLeftSec = rateLimiter.cooldownLeftSec()
         if (cooldownLeftSec > 0) {
             reasons.add("tikwm: пауза после блокировки (ещё ${cooldownLeftSec}с)")
         } else {
@@ -554,72 +470,35 @@ class BotEngine(private val ctx: Context) {
         jobId: String,
     ): TrackRecognition? = recognitionEngines.recognizeWithAudd(audioBytes, fileName, apiToken, jobId)
 
-    private fun buildButtons(info: TrackRecognition): JSONObject {
-        val full = "${info.artist} ${info.title}".trim()
-        val enc = URLEncoder.encode(full, "UTF-8")
-        val row1 = JSONArray()
-            .put(JSONObject().put("text", "🎧 Shazam").put("url", info.shazamUrl.ifBlank { "https://www.shazam.com/search/$enc" }))
-            .put(JSONObject().put("text", "🍎 Apple Music").put("url", info.appleUrl.ifBlank { "https://music.apple.com/search?term=$enc" }))
-        val row2 = JSONArray()
-            .put(JSONObject().put("text", "🟢 Spotify").put("url", info.spotifyUrl.ifBlank { "https://open.spotify.com/search/$enc" }))
-            .put(JSONObject().put("text", "▶️ YouTube Music").put("url", "https://music.youtube.com/search?q=$enc"))
-        return JSONObject().put("inline_keyboard", JSONArray().put(row1).put(row2))
-    }
+    private fun buildButtons(info: TrackRecognition): JSONObject = ButtonsBuilder.buildButtons(info)
 
-    private fun appendFeedbackRow(markup: JSONObject?, itemId: String): JSONObject? {
-        if (markup == null || itemId.isBlank()) return markup
-        val kb = markup.optJSONArray("inline_keyboard") ?: return markup
-        val row = JSONArray()
-            .put(JSONObject().put("text", "✅ Верно").put("callback_data", "fb:1:$itemId"))
-            .put(JSONObject().put("text", "❌ Неверно").put("callback_data", "fb:-1:$itemId"))
-        kb.put(row)
-        return markup
-    }
+    private fun appendFeedbackRow(markup: JSONObject?, itemId: String): JSONObject? =
+        ButtonsBuilder.appendFeedbackRow(markup, itemId)
 
-    private fun buildQueueKeyboard(count: Int, errorCount: Int = 0): JSONObject {
-        val row1 = JSONArray()
-            .put(JSONObject().put("text", "▶️ Скачать все MP3 ($count)").put("callback_data", "q:all"))
-        val row2 = JSONArray()
-            .put(JSONObject().put("text", "🎵 Только последний").put("callback_data", "q:last"))
-            .put(JSONObject().put("text", "🗑 Очистить").put("callback_data", "q:clear"))
-        val rows = JSONArray().put(row1).put(row2)
-        if (errorCount > 0) {
-            val rowErr = JSONArray()
-                .put(JSONObject().put("text", "⚠️ Ошибки ($errorCount)").put("callback_data", "m:errors"))
-            rows.put(rowErr)
-        }
-        val row3 = JSONArray()
-            .put(JSONObject().put("text", "⬅️ Меню").put("callback_data", "m:menu"))
-        rows.put(row3)
-        return JSONObject().put("inline_keyboard", rows)
-    }
+    private fun buildQueueKeyboard(count: Int, errorCount: Int = 0): JSONObject =
+        ButtonsBuilder.buildQueueKeyboard(count, errorCount)
 
     private fun sendOrUpdateQueueSummary(cfg: BotConfig, chatId: String, replyToMsgId: Long, editMessageId: Long = 0L) {
         val pending = QueueStore.pendingForChat(chatId)
         if (pending.isEmpty()) {
-            val emptyText = "📭 Очередь пуста. Пришли новые ссылки TikTok!"
-            val row = JSONArray()
-                .put(JSONObject().put("text", "🔄 Обновить").put("callback_data", "m:queue"))
-                .put(JSONObject().put("text", "⬅️ Меню").put("callback_data", "m:menu"))
-            val emptyKb = JSONObject().put("inline_keyboard", JSONArray().put(row))
+            val emptyText = StatusTextBuilder.buildQueueSummaryText(emptyList(), 0, 0)
+            val emptyKb = ButtonsBuilder.buildEmptyQueueKeyboard()
             val target = editMessageId.takeIf { it > 0L } ?: summaryPrefs.getLong(chatId, 0L)
             showMenuScreen(cfg, chatId, target, emptyText, emptyKb, replyToMsgId)
             summaryPrefs.edit().remove(chatId).apply()
             return
         }
         val errorCount = pending.count { it.status == QueueStatus.ERROR }
-        val preview = pending.take(5).mapIndexed { idx, it ->
-            if (it.status == QueueStatus.ERROR) {
-                val short = it.tiktokUrl.take(40) + if (it.tiktokUrl.length > 40) "…" else ""
-                "${idx + 1}. ❌ $short"
-            } else {
-                val d = if (it.durationSec > 0) " (${it.durationSec / 60}:%02d)".format(it.durationSec % 60) else ""
-                "${idx + 1}. ${it.artist} — ${it.title}$d"
-            }
-        }.joinToString("\n")
-        val more = if (pending.size > 5) "\n…и ещё ${pending.size - 5}" else ""
-        val errLine = if (errorCount > 0) "\n⚠️ Ошибок: $errorCount" else ""
-        val text = "📥 В очереди треков: ${pending.size}$errLine\n\n$preview$more\n\nНажми кнопку ниже или открой вкладку «Очередь» в приложении:"
+        val previewRows = pending.take(5).map {
+            StatusTextBuilder.QueuePreviewRow(
+                isError = it.status == QueueStatus.ERROR,
+                tiktokUrl = it.tiktokUrl,
+                artist = it.artist,
+                title = it.title,
+                durationSec = it.durationSec,
+            )
+        }
+        val text = StatusTextBuilder.buildQueueSummaryText(previewRows, pending.size, errorCount)
         val kb = buildQueueKeyboard(pending.size, errorCount)
 
         val oldId = editMessageId.takeIf { it > 0L } ?: summaryPrefs.getLong(chatId, 0L)

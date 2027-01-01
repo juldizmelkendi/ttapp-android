@@ -459,10 +459,12 @@ object LanSyncClient {
     /** Phase 3: Stop PC bot first before starting Android foreground service. */
     suspend fun takeBotFromPc(ctx: Context): Result<Unit> {
         val res = sendCommand(ctx, "bot_stop")
-        delay(500L)
         if (res.isSuccess) {
+            delay(500L)
             peerBotRunning.value = false
             BotState.log("ПК остановил бота, возвращаю на телефон")
+        } else {
+            BotState.log("Не удалось остановить бота на ПК (защита от 409 Conflict)")
         }
         return res
     }

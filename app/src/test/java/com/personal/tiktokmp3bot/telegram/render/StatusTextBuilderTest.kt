@@ -1,0 +1,74 @@
+package com.personal.tiktokmp3bot.telegram.render
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class StatusTextBuilderTest {
+
+    @Test
+    fun fmtUptimeHandlesMinutesHoursAndNegativeValues() {
+        assertEquals("0м", StatusTextBuilder.fmtUptime(-5_000L))
+        assertEquals("45м", StatusTextBuilder.fmtUptime(45 * 60_000L))
+        assertEquals("2ч 5м", StatusTextBuilder.fmtUptime((2 * 60 + 5) * 60_000L))
+    }
+
+    @Test
+    fun buildStatusTextIncludesGlobalQueueAndUptimeOnlyWhenRelevant() {
+        val offline = StatusTextBuilder.buildStatusText(
+            running = false,
+            pending = 2,
+            globalPending = 2,
+            sentCount = 10,
+            recognizedCount = 8,
+            lastActivity = "idle",
+            uptimeMs = 0L,
+            updatedTime = "12:00:00",
+        )
+        assertTrue(offline.contains("⏸ остановлен"))
+        assertFalse(offline.contains("всего у всех"))
+        assertFalse(offline.contains("В сети:"))
+
+        val online = StatusTextBuilder.buildStatusText(
+            running = true,
+            pending = 2,
+            globalPending = 5,
+            sentCount = 10,
+            recognizedCount = 8,
+            lastActivity = "downloading",
+            uptimeMs = 90 * 60_000L,
+            updatedTime = "12:30:00",
+        )
+        assertTrue(online.contains("✅ онлайн"))
+        assertTrue(online.contains("2 (всего у всех: 5)"))
+        assertTrue(online.contains("В сети: 1ч 30м"))
+    }
+
+    @Test
+    fun buildErrorsTextHandlesEmptyAndCapsList() {
+        assertEquals("✅ Ошибок нет.", StatusTextBuilder.buildErrorsText(emptyList()))
+
+        val many = (1..25).map { "https://tiktok.com/v/$it" to "err $it" }
+        val text = StatusTextBuilder.buildErrorsText(many)
+        assertTrue(text.contains("❌ Ошибки (25)"))
+        assertTrue(text.contains("20. https://tiktok.com/v/20"))
+        assertFalse(text.contains("21. https://tiktok.com/v/21"))
+    }
+
+    @Test
+    fun buildQueueSummaryTextFormatsEmptyErrorsAndOverflow() {
+        assertEquals("📭 Очередь пуста. Пришли новые ссылки TikTok!", StatusTextBuilder.buildQueueSummaryText(emptyList(), 0, 0))
+
+        val rows = listOf(
+            StatusTextBuilder.QueuePreviewRow(false, "https://vt.tiktok.com/1", "Artist A", "Track One", 125),
+            StatusTextBuilder.QueuePreviewRow(true, "https://www.tiktok.com/@very_long_username_here/video/1234567890", "", "", 0),
+        )
+        val summary = StatusTextBuilder.buildQueueSummaryText(rows, totalCount = 7, errorCount = 1)
+        assertTrue(summary.contains("📥 В очереди треков: 7"))
+        assertTrue(summary.contains("⚠️ Ошибок: 1"))
+        assertTrue(summary.contains("1. Artist A — Track One (2:05)"))
+        assertTrue(summary.contains("2. ❌ "))
+        assertTrue(summary.contains("…и ещё 2"))
+    }
+}
