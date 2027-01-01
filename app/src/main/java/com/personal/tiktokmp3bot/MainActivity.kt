@@ -38,6 +38,11 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
+import java.io.FileOutputStream
+import java.util.concurrent.TimeUnit
+import okhttp3.OkHttpClient
+import okhttp3.Request
 
 class MainActivity : AppCompatActivity() {
     private enum class Tab { BASIC, QUEUE, ADVANCED }
@@ -843,31 +848,105 @@ class MainActivity : AppCompatActivity() {
         dialog.show()
 
         lifecycleScope.launch {
-            val streamUrl = withContext(Dispatchers.IO) {
+            val previewClient = OkHttpClient.Builder()
+                .connectTimeout(15, TimeUnit.SECONDS)
+                .readTimeout(60, TimeUnit.SECONDS)
+                .followRedirects(true)
+                .build()
+            val local: Pair<File, Boolean>? = withContext(Dispatchers.IO) {
                 runCatching {
-                    val fresh = if (item.videoUrl.isBlank() && item.audioUrl.isBlank()) {
-                        engine.refreshStreamUrls(item)
-                    } else if (System.currentTimeMillis() - item.addedAtMs > 20 * 60_000L) {
-                        engine.refreshStreamUrls(item)
-                    } else {
-                        item
+                    var fresh = item
+                    val needRefresh = item.videoUrl.isBlank() || item.audioUrl.isBlank() ||
+                        System.currentTimeMillis() - item.addedAtMs > 20 * 60_000L
+                    if (needRefresh) {
+                        // v1.4.1: ошибка обновления ссылок не должна ломать превью — играем тем, что уже есть
+                        fresh = runCatching { engine.refreshStreamUrls(item) }.getOrDefault(item)
                     }
-                    fresh.videoUrl.ifBlank { fresh.audioUrl }
-                }.getOrDefault("")
+                    val candidates = listOf(fresh.videoUrl to true, fresh.audioUrl to false)
+                        .filter { it.first.isNotBlank() }
+                    for ((u, isVideo) in candidates) {
+                        val f = downloadPreviewFile(previewClient, u, item.jobId)
+                        if (f != null) return@runCatching (f to isVideo)
+                    }
+                    null
+                }.getOrNull()
             }
-            if (streamUrl.isBlank()) {
-                statusView.text = "Не удалось получить ссылку на поток"
-                return@launch
-            }
-            videoView.setVideoURI(Uri.parse(streamUrl))
-            videoView.setOnPreparedListener {
-                statusView.text = "Потоковый предпросмотр (без сохранения на диск)"
-                videoView.start()
+            if (local != null) {
+                videoView.setVideoURI(Uri.fromFile(local.first))
+                videoView.setOnPreparedListener {
+                    statusView.text = if (local.second) "Видео из кеша на устройстве"
+                    else "Видео недоступно — играет только звук"
+                    videoView.start()
+                }
+            } else {
+                // запасной путь: прямой поток без скачивания
+                val streamUrl = withContext(Dispatchers.IO) {
+                    runCatching {
+                        val fresh = runCatching { engine.refreshStreamUrls(item) }.getOrDefault(item)
+                        fresh.videoUrl.ifBlank { fresh.audioUrl }
+                    }.getOrDefault("")
+                }
+                if (streamUrl.isBlank()) {
+                    statusView.text = "Не удалось получить ссылку на видео"
+                    return@launch
+                }
+                videoView.setVideoURI(Uri.parse(streamUrl))
+                videoView.setOnPreparedListener {
+                    statusView.text = "Потоковый предпросмотр"
+                    videoView.start()
+                }
             }
             videoView.setOnErrorListener { _, _, _ ->
-                statusView.text = "Не удалось воспроизвести поток — попробуй нажать ↓ MP3"
+                statusView.text = "Не удалось воспроизвести — попробуй нажать ↓ MP3"
                 true
             }
+        }
+    }
+
+    /** v1.4.1: скачать короткое видео в кеш с нужными заголовками (VideoView не умеет ставить UA/Referer). */
+    private fun downloadPreviewFile(client: OkHttpClient, url: String, jobId: String): File? {
+        val dir = File(cacheDir, "preview").apply { mkdirs() }
+        val safeJob = jobId.ifBlank { "preview" }
+        val out = File(dir, "preview_${safeJob}.bin")
+        if (out.exists() && out.length() > 10_000L) return out
+        val limit = 90L * 1024L * 1024L
+        val req = Request.Builder()
+            .url(url)
+            .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+            .header("Referer", "https://www.tiktok.com/")
+            .header("Accept", "*/*")
+            .get()
+            .build()
+        return try {
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return null
+                val body = resp.body ?: return null
+                if (body.contentLength() > limit) return null
+                var total = 0L
+                body.byteStream().use { input ->
+                    FileOutputStream(out).use { output ->
+                        val buf = ByteArray(64 * 1024)
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n <= 0) break
+                            total += n
+                            if (total > limit) {
+                                out.delete()
+                                return null
+                            }
+                            output.write(buf, 0, n)
+                        }
+                    }
+                }
+                if (total <= 10_000L) {
+                    out.delete()
+                    return null
+                }
+                out
+            }
+        } catch (_: Throwable) {
+            out.delete()
+            null
         }
     }
 

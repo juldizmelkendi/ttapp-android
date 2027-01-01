@@ -41,7 +41,59 @@ class BotEngine(private val ctx: Context) {
     private val jsonType = "application/json; charset=utf-8".toMediaType()
     private val audioMime = "audio/mpeg".toMediaType()
     private val imageMime = "image/jpeg".toMediaType()
-    private val tiktokRegex = Regex("https?://(?:www\\.|vm\\.|vt\\.|m\\.)?tiktok\\.com/[^\\s<>\\\"']+", RegexOption.IGNORE_CASE)
+    private val tiktokRegex = Regex("https?://(?:[a-z0-9-]+\\.)*tiktok\\.com/[^\\s<>\\\"']+", RegexOption.IGNORE_CASE)
+
+    // v1.4.1: единый темп для всех запросов к TikTok/tikwm (3.5–6 сек между запросами)
+    private val tikTokPaceLock = Any()
+    private var lastTikTokNetMs = 0L
+    private val rnd = java.util.Random()
+    private val resolveCache = java.util.Collections.synchronizedMap(HashMap<String, String>())
+
+    // v1.4.1: пауза для tikwm после 403/Cloudflare (15 минут), чтобы не долбить сервис
+    private val tikwmCooldownUntilMs = java.util.concurrent.atomic.AtomicLong(0L)
+    private val tikwmCooldownMs = 15 * 60_000L
+
+    private fun paceTikTok() {
+        synchronized(tikTokPaceLock) {
+            val waitMs = (3500L + rnd.nextInt(2500)) - (System.currentTimeMillis() - lastTikTokNetMs)
+            if (waitMs > 0) Thread.sleep(waitMs)
+            lastTikTokNetMs = System.currentTimeMillis()
+        }
+    }
+
+    private fun isTikTokBlockMsg(msg: String): Boolean {
+        val low = msg.lowercase(Locale.US)
+        return listOf("403", "cloudflare", "блокиров", "captcha", "проверк", "429", "rate limit").any { low.contains(it) }
+    }
+
+    /** v1.4.1: сокращённые ссылки (vt./vm., /t/CODE/) -> канонический адрес www.tiktok.com/@user/video/ID. */
+    private fun resolveTikTokUrl(url: String, jobId: String): String {
+        val clean = url.trim()
+        resolveCache[clean]?.let { return it }
+        val afterScheme = clean.substringAfter("://", clean).lowercase(Locale.US)
+        val host = afterScheme.substringBefore('/')
+        val path = afterScheme.substringAfter('/', "")
+        val isShort = host.startsWith("vt.") || host.startsWith("vm.") ||
+            path.startsWith("t/") || Regex("^[a-z0-9]{6,12}/?$").matches(path)
+        if (!isShort) return clean
+        val resolved = runCatching {
+            paceTikTok()
+            val req = Request.Builder()
+                .url(clean)
+                .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+                .head()
+                .build()
+            client.newCall(req).execute().use { resp ->
+                resp.request.url.toString().substringBefore('?').trimEnd('/')
+            }
+        }.getOrNull()
+        if (!resolved.isNullOrBlank() && resolved.contains("/video/") && resolved != clean) {
+            resolveCache[clean] = resolved
+            BotState.log("[#$jobId] Ссылка раскрыта: $resolved")
+            return resolved
+        }
+        return clean
+    }
 
     // tikwm.com free API strictly limits requests to ~1 req/sec
     private val tikwmLock = Any()
@@ -66,6 +118,8 @@ class BotEngine(private val ctx: Context) {
         return when {
             listOf("cloudflare", "captcha", "403", "html", "блокир").any { raw.contains(it) } ->
                 "Сервис TikTok временно блокирует запросы с этого подключения. Попробуй через минуту или переключись на Wi-Fi."
+            listOf("cross_border", "10231").any { raw.contains(it) } ->
+                "TikTok закрыл этот ролик для нашего региона."
             listOf("limit", "1 request", "429", "too many", "rate", "перегруж").any { raw.contains(it) } ->
                 "Сервис временно перегружен из-за очереди ссылок. Попробуй через пару секунд."
             listOf("private", "unavailable", "not available", "deleted", "404", "удал").any { raw.contains(it) } ->
@@ -351,6 +405,7 @@ class BotEngine(private val ctx: Context) {
                 lastTikwmCallMs = System.currentTimeMillis()
             }
             try {
+                paceTikTok()
                 val req = Request.Builder()
                     .url("https://$host/api/?url=$encoded")
                     .header("User-Agent", "Mozilla/5.0")
@@ -378,6 +433,7 @@ class BotEngine(private val ctx: Context) {
 
     /** v1.3 fallback: direct TikTok web page (no third-party API). Parses __UNIVERSAL_DATA_FOR_REHYDRATION__. */
     private fun fetchViaTikTokWeb(url: String, jobId: String): JSONObject {
+        paceTikTok()
         val req = Request.Builder()
             .url(url)
             .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
@@ -396,16 +452,29 @@ class BotEngine(private val ctx: Context) {
             throw RuntimeException("страница без данных ролика")
         }
         val scope = JSONObject(m.groupValues[1]).optJSONObject("__DEFAULT_SCOPE__")
-        val item = scope?.optJSONObject("webapp.video-detail")?.optJSONObject("itemInfo")?.optJSONObject("itemStruct")
-            ?: throw RuntimeException("ролик удалён или закрыт (нет itemStruct)")
+        val vd = scope?.optJSONObject("webapp.video-detail")
+        val item = vd?.optJSONObject("itemInfo")?.optJSONObject("itemStruct")
+            ?: run {
+                val code = vd?.optInt("statusCode", 0) ?: 0
+                val msg = (vd?.optString("statusMsg", "") ?: "").lowercase(Locale.US)
+                when {
+                    code == 10231 || msg.contains("cross_border") ->
+                        throw RuntimeException("TikTok закрыл ролик по региону (cross_border_violation, code $code)")
+                    code != 0 -> throw RuntimeException("ролик удалён или закрыт (statusCode $code)")
+                    else -> throw RuntimeException("ролик удалён или закрыт (нет itemStruct)")
+                }
+            }
         val music = item.optJSONObject("music")
         val playUrl = music?.optString("playUrl", "") ?: ""
         if (playUrl.isBlank()) throw RuntimeException("в ролике нет дорожки музыки")
         val video = item.optJSONObject("video")
+        val videoPlay = extractTikTokVideoPlayUrl(video)
         val author = item.optJSONObject("author")
         BotState.log("[#$jobId] Аудио получено напрямую со страницы TikTok")
         return JSONObject()
             .put("music", playUrl)
+            .put("play", videoPlay)
+            .put("wmplay", videoPlay)
             .put("duration", video?.optInt("duration", 0) ?: 0)
             .put("cover", video?.optString("cover", "") ?: "")
             .put("title", item.optString("desc", ""))
@@ -419,6 +488,25 @@ class BotEngine(private val ctx: Context) {
                     .put("cover", music?.optString("coverLarge", "") ?: "")
                     .put("duration", music?.optInt("duration", 0) ?: 0)
             )
+    }
+
+    /** v1.4.1: ссылка на видеопоток для предпросмотра из TikTok web itemStruct.video. */
+    private fun extractTikTokVideoPlayUrl(video: JSONObject?): String {
+        if (video == null) return ""
+        for (k in listOf("playAddr", "downloadAddr", "playApi", "downloadAddrH265", "playAddrH265")) {
+            val u = video.optString(k, "").trim()
+            if (u.startsWith("http")) return u
+        }
+        val infos = video.optJSONArray("bitrateInfo") ?: return ""
+        for (i in 0 until infos.length()) {
+            val playAddr = infos.optJSONObject(i)?.optJSONObject("PlayAddr") ?: continue
+            val urls = playAddr.optJSONArray("UrlList") ?: continue
+            for (j in 0 until urls.length()) {
+                val u = urls.optString(j, "").trim()
+                if (u.startsWith("http")) return u
+            }
+        }
+        return ""
     }
 
     /** v1.3 fallback: self-hosted cobalt (audio) + TikTok oEmbed for metadata. */
@@ -470,27 +558,49 @@ class BotEngine(private val ctx: Context) {
             )
     }
 
-    /** v1.3: TikTok audio chain: tikwm (2 hosts) -> direct TikTok page -> cobalt. Clear reasons on total failure. */
+    /** v1.4.1: TikTok audio chain с троттлингом: tikwm (2 хоста, пауза после 403) -> прямое TikTok -> cobalt. */
     fun fetchTikTokAudio(url: String, jobId: String, cfgOverride: BotConfig? = null): JSONObject {
         val cfg = cfgOverride ?: BotConfig.load(ctx)
         val reasons = mutableListOf<String>()
-        val sources: List<Pair<String, () -> JSONObject>> = listOf(
-            "tikwm" to { fetchTikwmHost("www.tikwm.com", url, jobId, 3) },
-            "tikwm-alt" to { fetchTikwmHost("tikwm.com", url, jobId, 2) },
-            "tiktok-web" to { fetchViaTikTokWeb(url, jobId) },
-        )
-        for ((name, call) in sources) {
-            try {
-                val data = call()
-                if (reasons.isNotEmpty()) {
-                    BotState.log("[#$jobId] Аудио получено через запасной источник $name. До этого: ${reasons.joinToString("; ")}")
+        val resolved = resolveTikTokUrl(url, jobId)
+        val cooldownLeftSec = ((tikwmCooldownUntilMs.get() - System.currentTimeMillis()) / 1000).coerceAtLeast(0)
+        if (cooldownLeftSec > 0) {
+            reasons.add("tikwm: пауза после блокировки (ещё ${cooldownLeftSec}с)")
+        } else {
+            for (host in listOf("www.tikwm.com", "tikwm.com")) {
+                val left = ((tikwmCooldownUntilMs.get() - System.currentTimeMillis()) / 1000).coerceAtLeast(0)
+                if (left > 0) {
+                    reasons.add("tikwm-alt: пауза после блокировки (ещё ${left}с)")
+                    break
                 }
-                return data
-            } catch (e: Throwable) {
-                val msg = (e.message ?: e.javaClass.simpleName).take(120)
-                reasons.add("$name: $msg")
-                BotState.log("[#$jobId] Источник $name не сработал: $msg")
+                try {
+                    val data = fetchTikwmHost(host, resolved, jobId, 1)
+                    if (reasons.isNotEmpty()) {
+                        BotState.log("[#$jobId] Аудио получено через запасной источник tikwm ($host). До этого: ${reasons.joinToString("; ")}")
+                    }
+                    return data
+                } catch (e: Throwable) {
+                    val msg = (e.message ?: e.javaClass.simpleName).take(120)
+                    reasons.add("tikwm ($host): $msg")
+                    BotState.log("[#$jobId] Источник tikwm ($host) не сработал: $msg")
+                    if (isTikTokBlockMsg(msg)) {
+                        tikwmCooldownUntilMs.set(System.currentTimeMillis() + tikwmCooldownMs)
+                        BotState.log("[#$jobId] tikwm ответил блокировкой — пауза 15 мин")
+                        break
+                    }
+                }
             }
+        }
+        try {
+            val data = fetchViaTikTokWeb(resolved, jobId)
+            if (reasons.isNotEmpty()) {
+                BotState.log("[#$jobId] Аудио получено через запасной источник tiktok-web. До этого: ${reasons.joinToString("; ")}")
+            }
+            return data
+        } catch (e: Throwable) {
+            val msg = (e.message ?: "ошибка").take(120)
+            reasons.add("tiktok-web: $msg")
+            BotState.log("[#$jobId] Источник tiktok-web не сработал: $msg")
         }
         if (cfg.cobaltApiUrl.isNotBlank()) {
             try {
@@ -1278,7 +1388,9 @@ class BotEngine(private val ctx: Context) {
         var addedCount = 0
         val failedUrls = mutableListOf<String>()
         try {
-            for (url in urls) {
+            for ((idx, url) in urls.withIndex()) {
+                // v1.4.1: пауза между ссылками, чтобы TikTok не банил подключение
+                if (idx > 0) Thread.sleep(3500L + rnd.nextInt(2500))
                 try {
                     val item = scanToQueue(url, chatId, userId, msgId)
                     addedCount++
