@@ -596,9 +596,9 @@ class BotEngine(private val ctx: Context) {
         val musicTitle = musicInfo?.optString("title")?.trim().orEmpty()
         val musicAuthor = musicInfo?.optString("author")?.trim().orEmpty()
         val musicOriginal = musicInfo?.optBoolean("original", false) == true
-            || musicTitle.lowercase(Locale.US).contains("original sound")
-        // Для оригинальных звуков используем описание ролика, а не «original sound»
-        val title = if (musicTitle.isNotBlank() && !musicTitle.lowercase(Locale.US).contains("original sound"))
+            || RecognitionMatching.isOriginalSoundTitle(musicTitle)
+        // Для оригинальных звуков используем описание ролика, а не «оригинальный звук»
+        val title = if (musicTitle.isNotBlank() && !RecognitionMatching.isOriginalSoundTitle(musicTitle))
             musicTitle
         else
             data.optString("title", "TikTok Audio").ifBlank { "TikTok Audio" }
@@ -622,7 +622,7 @@ class BotEngine(private val ctx: Context) {
         var recCover = coverUrl
         var recognized = false
         var officialSec = 0
-        if (cfg.recognizeTracks && audioUrl.isNotBlank() && ShazamNative.isAvailable()) {
+        if (cfg.recognizeTracks && audioUrl.isNotBlank()) {
             BotState.setActivity("Определяю трек (#$jobId)...")
             onProgress?.invoke("🎧 Определяю трек (#$jobId)…")
             val prefix = runCatching { downloadPrefixBytes(audioUrl, 1_800_000) }.getOrNull()
@@ -635,27 +635,37 @@ class BotEngine(private val ctx: Context) {
                 val disagreed = shazamRec != null && auddRec != null &&
                     !shazamGeneric && !auddGeneric &&
                     !titlesMatch(shazamRec.title, auddRec.title)
-                val matchesTiktok = shazamRec != null && shazamRec.title.isNotBlank() &&
-                    (musicTitle.isBlank() || musicTitle.lowercase(Locale.US).contains("original sound") || titlesMatch(shazamRec.title, musicTitle))
-                val useShazam = shazamRec != null && shazamRec.title.isNotBlank() && !shazamGeneric &&
-                    (auddRec == null || auddRec.title.isBlank() || auddGeneric || titlesMatch(shazamRec.title, auddRec.title)) &&
-                    matchesTiktok
-                if (useShazam) {
-                    recTitle = shazamRec!!.title
-                    recArtist = shazamRec.artist.ifBlank { recArtist }
-                    recAlbum = shazamRec.album
-                    if (shazamRec.coverUrl.isNotBlank()) recCover = shazamRec.coverUrl
+                val tiktokOriginal = musicOriginal || musicTitle.isBlank()
+                fun matchesTiktok(r: TrackRecognition): Boolean =
+                    r.title.isNotBlank() && (tiktokOriginal || titlesMatch(r.title, musicTitle))
+                val rec = when {
+                    disagreed -> null
+                    shazamRec != null && !shazamGeneric && matchesTiktok(shazamRec) &&
+                        (auddRec == null || auddRec.title.isBlank() || auddGeneric || titlesMatch(shazamRec.title, auddRec.title)) -> shazamRec
+                    auddRec != null && !auddGeneric && matchesTiktok(auddRec) -> auddRec
+                    else -> null
+                }
+                if (rec != null) {
+                    recTitle = rec.title
+                    recArtist = rec.artist.ifBlank { recArtist }
+                    recAlbum = rec.album
+                    if (rec.coverUrl.isNotBlank()) recCover = rec.coverUrl
                     recognized = true
                     officialSec = runCatching { fetchOfficialDurationSec(recArtist, recTitle) }.getOrDefault(0)
-                    BotState.log("[#$jobId] Распознано при сканировании: $recArtist — $recTitle" +
-                        if (auddRec != null && !auddGeneric) " (AudD подтвердил)" else "")
-                } else if (shazamRec != null && shazamRec.title.isNotBlank()) {
-                    if (disagreed) {
-                        BotState.log("[#$jobId] Shazam и AudD не совпали (${shazamRec.artist} — ${shazamRec.title} vs ${auddRec?.artist} — ${auddRec?.title}), использую метаданные TikTok")
-                    } else {
-                        BotState.log("[#$jobId] Shazam не совпал с TikTok (${shazamRec.artist} — ${shazamRec.title}), использую метаданные TikTok")
+                    val confirmed = shazamRec != null && auddRec != null && !shazamGeneric && !auddGeneric && titlesMatch(shazamRec.title, auddRec.title)
+                    BotState.log("[#$jobId] Распознано при сканировании (${rec.source}): $recArtist — $recTitle" +
+                        if (confirmed) " (Shazam и AudD совпали)" else "")
+                } else {
+                    val failedRec = when {
+                        disagreed -> "Shazam и AudD не совпали (${shazamRec?.artist} — ${shazamRec?.title} vs ${auddRec?.artist} — ${auddRec?.title})"
+                        shazamRec != null && !shazamGeneric -> "Shazam (${shazamRec.artist} — ${shazamRec.title}) не совпал с TikTok ($musicTitle)"
+                        auddRec != null && !auddGeneric -> "AudD (${auddRec.artist} — ${auddRec.title}) не совпал с TikTok ($musicTitle)"
+                        else -> "Shazam/AudD: совпадений нет"
                     }
+                    BotState.log("[#$jobId] Распознавание не принято: $failedRec")
                 }
+            } else {
+                BotState.log("[#$jobId] Распознавание: не удалось скачать аудио для пробы")
             }
         }
 
@@ -898,13 +908,23 @@ class BotEngine(private val ctx: Context) {
                         }
                     }
 
-                    val recMatchesTiktok = if (fresh.musicOriginal) {
+                    val tikTokOriginal = fresh.musicOriginal || fresh.title.isBlank() ||
+                        RecognitionMatching.isOriginalSoundTitle(fresh.title)
+                    val recMatchesTiktok = if (tikTokOriginal) {
                         rec != null && rec.title.isNotBlank() && !isLikelyGenericMatch(rec.artist, rec.title)
                     } else {
-                        rec != null && rec.title.isNotBlank() &&
-                            (fresh.title.isBlank() || fresh.title.lowercase(Locale.US).contains("original sound") || titlesMatch(rec.title, fresh.title))
+                        rec != null && rec.title.isNotBlank() && titlesMatch(rec.title, fresh.title)
                     }
                     val useRec = rec != null && rec.title.isNotBlank() && recMatchesTiktok
+                    if (!useRec) {
+                        if (disagreed) {
+                            BotState.log("[#$jobId] Распознавание не принято: Shazam и AudD не совпали (${shazamRec?.artist} — ${shazamRec?.title} vs ${auddRec?.artist} — ${auddRec?.title})")
+                        } else if (rec != null && rec.title.isNotBlank()) {
+                            BotState.log("[#$jobId] Распознавание не принято: ${rec.source} (${rec.artist} — ${rec.title}) не совпал с TikTok (${fresh.artist} — ${fresh.title})")
+                        } else {
+                            BotState.log("[#$jobId] Распознавание не принято: Shazam/AudD совпадений нет (${fresh.artist} — ${fresh.title})")
+                        }
+                    }
                     if (useRec) {
                         title = rec!!.title
                         artist = rec.artist.ifBlank { artist }

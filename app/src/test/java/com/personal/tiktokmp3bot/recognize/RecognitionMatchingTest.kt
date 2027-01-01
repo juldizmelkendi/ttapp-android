@@ -33,6 +33,17 @@ class RecognitionMatchingTest {
     }
 
     @Test
+    fun originalSound_localized() {
+        assertTrue(RecognitionMatching.isOriginalSoundTitle("оригинальный звук"))
+        assertTrue(RecognitionMatching.isOriginalSoundTitle("Оригінальний аудіозапис"))
+        assertTrue(RecognitionMatching.isOriginalSoundTitle("son original - mic42800"))
+        assertTrue(RecognitionMatching.isOriginalSoundTitle("original sound"))
+        assertTrue(RecognitionMatching.isOriginalSoundTitle("sonido original"))
+        assertFalse(RecognitionMatching.isOriginalSoundTitle("Believer"))
+        assertFalse(RecognitionMatching.isOriginalSoundTitle(""))
+    }
+
+    @Test
     fun generic_notDetected() {
         assertFalse(RecognitionMatching.isLikelyGenericMatch("Imagine Dragons", "Believer"))
     }

@@ -25,6 +25,20 @@ object RecognitionMatching {
         return inter >= maxOf(1, minOf(ta.size, tb.size) / 2)
     }
 
+    /** v1.9.4: TikTok пишет «оригинальный звук» на языке региона, а не только «original sound». */
+    fun isOriginalSoundTitle(title: String): Boolean {
+        val t = title.lowercase(Locale.US).trim()
+        if (t.isBlank()) return false
+        val phrases = listOf(
+            "original sound", "original audio", "оригинальный звук", "оригінальний аудіозапис",
+            "оригінальний звук", "оригинални звук", "оригиналан звук", "оригінални звучни запис",
+            "son original", "sonido original", "originalton", "suono originale", "som original",
+            "dźwięk oryginalny", "orijinal ses", "özgün ses", "originalni zvuk", "originaalne heli",
+            "originaalne audio", "originali suono"
+        )
+        return phrases.any { t.contains(it) }
+    }
+
     fun isLikelyGenericMatch(artist: String, title: String): Boolean {
         val combined = "$artist $title".lowercase()
         val keywords = listOf(
