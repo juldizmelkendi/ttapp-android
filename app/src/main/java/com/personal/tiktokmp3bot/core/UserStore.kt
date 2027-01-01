@@ -1,4 +1,12 @@
-package com.personal.tiktokmp3bot
+package com.personal.tiktokmp3bot.core
+
+import com.personal.tiktokmp3bot.core.*
+import com.personal.tiktokmp3bot.network.*
+import com.personal.tiktokmp3bot.sync.*
+import com.personal.tiktokmp3bot.service.*
+import com.personal.tiktokmp3bot.ui.*
+import com.personal.tiktokmp3bot.R
+import com.personal.tiktokmp3bot.BuildConfig
 
 import android.content.Context
 import kotlinx.coroutines.flow.MutableStateFlow

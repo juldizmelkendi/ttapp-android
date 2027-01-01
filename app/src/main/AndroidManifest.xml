@@ -17,7 +17,7 @@
         android:theme="@style/Theme.TikTokMp3Bot">
 
         <activity
-            android:name=".MainActivity"
+            android:name=".ui.MainActivity"
             android:exported="true"
             android:launchMode="singleTop">
             <intent-filter>
@@ -27,7 +27,7 @@
         </activity>
 
         <service
-            android:name=".BotForegroundService"
+            android:name=".service.BotForegroundService"
             android:exported="false"
             android:foregroundServiceType="dataSync"
             android:stopWithTask="false" />
