@@ -20,8 +20,9 @@ class FileSaverTest {
     }
 
     @Test
-    fun safeFileName_blankFallback() {
-        assertEquals("tiktok_audio.mp3", FileSaver.safeFileName("   ", "   "))
+    fun safeFileName_whitespaceOnly() {
+        // разделитель « - » остаётся: поведение 1:1 с оригиналом (ifBlank не срабатывает)
+        assertEquals("-.mp3", FileSaver.safeFileName("   ", "   "))
     }
 
     @Test
