@@ -19,6 +19,8 @@ import java.security.MessageDigest
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 data class TrackRecognition(
     val source: String,
@@ -85,22 +87,46 @@ class BotEngine(private val ctx: Context) {
     private val imageMime = "image/jpeg".toMediaType()
     private val tiktokRegex = Regex("https?://(?:[a-z0-9-]+\\.)*tiktok\\.com/[^\\s<>\\\"']+", RegexOption.IGNORE_CASE)
 
-    // v1.4.1: единый темп для всех запросов к TikTok/tikwm (3.5–6 сек между запросами)
+    // v1.5.0: быстрый, но безопасный темп: tikwm ~1.2/с (лимит API ~1 req/s), TikTok web ~2/с
     private val tikTokPaceLock = Any()
     private var lastTikTokNetMs = 0L
+    private val tikwmPaceLock = Any()
+    private var lastTikwmNetMs = 0L
     private val rnd = java.util.Random()
     private val resolveCache = java.util.Collections.synchronizedMap(HashMap<String, String>())
 
-    // v1.4.1: пауза для tikwm после 403/Cloudflare (15 минут), чтобы не долбить сервис
-    private val tikwmCooldownUntilMs = java.util.concurrent.atomic.AtomicLong(0L)
-    private val tikwmCooldownMs = 15 * 60_000L
+    // v1.5.0: адаптивный кулдаун tikwm: 30с -> 60с -> 120с -> 300с (макс), сброс после успеха
+    private val tikwmCooldownUntilMs = AtomicLong(0L)
+    private val tikwmStrikes = AtomicInteger(0)
+    private val TIKWM_BACKOFF_BASE_MS = 30_000L
+    private val TIKWM_BACKOFF_MAX_MS = 5 * 60_000L
 
     private fun paceTikTok() {
         synchronized(tikTokPaceLock) {
-            val waitMs = (3500L + rnd.nextInt(2500)) - (System.currentTimeMillis() - lastTikTokNetMs)
+            val waitMs = (1500L + rnd.nextInt(1000)) - (System.currentTimeMillis() - lastTikTokNetMs)
             if (waitMs > 0) Thread.sleep(waitMs)
             lastTikTokNetMs = System.currentTimeMillis()
         }
+    }
+
+    private fun paceTikwm() {
+        synchronized(tikwmPaceLock) {
+            val waitMs = (1100L + rnd.nextInt(300)) - (System.currentTimeMillis() - lastTikwmNetMs)
+            if (waitMs > 0) Thread.sleep(waitMs)
+            lastTikwmNetMs = System.currentTimeMillis()
+        }
+    }
+
+    private fun resetTikwmBackoff() {
+        tikwmStrikes.set(0)
+        tikwmCooldownUntilMs.set(0L)
+    }
+
+    private fun noteTikwmBlocked(jobId: String, msg: String) {
+        val strikes = tikwmStrikes.incrementAndGet().coerceAtMost(5)
+        val backoffMs = minOf(TIKWM_BACKOFF_BASE_MS shl (strikes - 1), TIKWM_BACKOFF_MAX_MS)
+        tikwmCooldownUntilMs.set(System.currentTimeMillis() + backoffMs)
+        BotState.log("[#$jobId] tikwm блокирует ($msg) — пауза ${backoffMs / 1000}с (попытка $strikes)")
     }
 
     private fun isTikTokBlockMsg(msg: String): Boolean {
@@ -136,10 +162,6 @@ class BotEngine(private val ctx: Context) {
         }
         return clean
     }
-
-    // tikwm.com free API strictly limits requests to ~1 req/sec
-    private val tikwmLock = Any()
-    private var lastTikwmCallMs = 0L
 
     // AudD circuit breaker (1 hour cooldown on quota/auth errors)
     @Volatile
@@ -187,6 +209,104 @@ class BotEngine(private val ctx: Context) {
                 throw RuntimeException(json.optString("description", "Telegram API error"))
             }
             return json
+        }
+    }
+
+    /** v1.5.0: «печатает…» в Telegram, чтобы было видно, что бот жив. */
+    private fun tgTyping(cfg: BotConfig, chatId: String, action: String = "typing") {
+        if (cfg.botToken.isBlank() || chatId.isBlank()) return
+        runCatching {
+            tgPost(
+                cfg.botToken,
+                "sendChatAction",
+                JSONObject().put("chat_id", chatId).put("action", action)
+            )
+        }
+    }
+
+    /** v1.5.0: редактировать статус-сообщение; removeKeyboard=true убирает кнопки. */
+    private fun tgEditStatus(
+        cfg: BotConfig,
+        chatId: String,
+        messageId: Long,
+        text: String,
+        removeKeyboard: Boolean = false,
+    ): Boolean {
+        if (cfg.botToken.isBlank() || chatId.isBlank() || messageId <= 0L) return false
+        val body = JSONObject()
+            .put("chat_id", chatId)
+            .put("message_id", messageId)
+            .put("text", text)
+        if (removeKeyboard) {
+            body.put("reply_markup", JSONObject().put("inline_keyboard", JSONArray()))
+        }
+        return runCatching { tgPost(cfg.botToken, "editMessageText", body) }.isSuccess
+    }
+
+    private fun tgDeleteMessage(cfg: BotConfig, chatId: String, messageId: Long) {
+        if (cfg.botToken.isBlank() || chatId.isBlank() || messageId <= 0L) return
+        runCatching {
+            tgPost(
+                cfg.botToken,
+                "deleteMessage",
+                JSONObject().put("chat_id", chatId).put("message_id", messageId)
+            )
+        }
+    }
+
+    private fun fmtUptime(ms: Long): String {
+        val totalMin = (ms / 60_000L).coerceAtLeast(0L)
+        val h = totalMin / 60
+        val m = totalMin % 60
+        return if (h > 0) "${h}ч ${m}м" else "${m}м"
+    }
+
+    private fun sendStatusMessage(cfg: BotConfig, chatId: String, replyToMsgId: Long) {
+        if (cfg.botToken.isBlank() || chatId.isBlank()) return
+        val pending = QueueStore.pendingForChat(chatId).size
+        val globalPending = QueueStore.pendingAll().size
+        val uptimeMs = BotState.startedAtMs.value.let { if (it > 0L) System.currentTimeMillis() - it else 0L }
+        val text = buildString {
+            append("✅ Бот работает\n")
+            append("• В очереди: ").append(pending)
+            if (globalPending > pending) append(" (всего у всех: ").append(globalPending).append(")")
+            append("\n• Отправлено MP3: ").append(BotState.sentCount.value)
+            append("\n• Распознано треков: ").append(BotState.recognizedCount.value)
+            append("\n• Сейчас: ").append(BotState.lastActivity.value)
+            if (uptimeMs > 0L) append("\n• В сети: ").append(fmtUptime(uptimeMs))
+            append("\n\n/queue — показать очередь • /help — справка")
+        }
+        runCatching {
+            tgPost(
+                cfg.botToken,
+                "sendMessage",
+                JSONObject()
+                    .put("chat_id", chatId)
+                    .put("text", text)
+                    .put("reply_to_message_id", replyToMsgId)
+            )
+        }
+    }
+
+    private fun sendHelpMessage(cfg: BotConfig, chatId: String, replyToMsgId: Long) {
+        if (cfg.botToken.isBlank() || chatId.isBlank()) return
+        val text = "Что умею:\n" +
+            "• Пришли ссылку TikTok — сложу в очередь с превью\n" +
+            "• Кнопки под очередью: скачать все / только последний / очистить\n" +
+            "• Автопилот — сразу скачивать MP3 без кнопок\n\n" +
+            "Команды:\n" +
+            "/queue — показать очередь\n" +
+            "/status или /ping — проверить, что бот работает\n" +
+            "/help — эта справка"
+        runCatching {
+            tgPost(
+                cfg.botToken,
+                "sendMessage",
+                JSONObject()
+                    .put("chat_id", chatId)
+                    .put("text", text)
+                    .put("reply_to_message_id", replyToMsgId)
+            )
         }
     }
 
@@ -440,14 +560,8 @@ class BotEngine(private val ctx: Context) {
         val encoded = URLEncoder.encode(url, "UTF-8")
         var lastErr: Throwable? = null
         for (attempt in 1..maxAttempts) {
-            synchronized(tikwmLock) {
-                val now = System.currentTimeMillis()
-                val waitMs = 1500L - (now - lastTikwmCallMs)
-                if (waitMs > 0) Thread.sleep(waitMs)
-                lastTikwmCallMs = System.currentTimeMillis()
-            }
+            paceTikwm()
             try {
-                paceTikTok()
                 val req = Request.Builder()
                     .url("https://$host/api/?url=$encoded")
                     .header("User-Agent", "Mozilla/5.0")
@@ -622,14 +736,11 @@ class BotEngine(private val ctx: Context) {
         if (cooldownLeftSec > 0) {
             reasons.add("tikwm: пауза после блокировки (ещё ${cooldownLeftSec}с)")
         } else {
+            var blockedMsg: String? = null
             for (host in listOf("www.tikwm.com", "tikwm.com")) {
-                val left = ((tikwmCooldownUntilMs.get() - System.currentTimeMillis()) / 1000).coerceAtLeast(0)
-                if (left > 0) {
-                    reasons.add("tikwm-alt: пауза после блокировки (ещё ${left}с)")
-                    break
-                }
                 try {
                     val data = fetchTikwmHost(host, resolved, jobId, 1)
+                    resetTikwmBackoff()
                     if (reasons.isNotEmpty()) {
                         BotState.log("[#$jobId] Аудио получено через запасной источник tikwm ($host). До этого: ${reasons.joinToString("; ")}")
                     }
@@ -638,13 +749,10 @@ class BotEngine(private val ctx: Context) {
                     val msg = (e.message ?: e.javaClass.simpleName).take(120)
                     reasons.add("tikwm ($host): $msg")
                     BotState.log("[#$jobId] Источник tikwm ($host) не сработал: $msg")
-                    if (isTikTokBlockMsg(msg)) {
-                        tikwmCooldownUntilMs.set(System.currentTimeMillis() + tikwmCooldownMs)
-                        BotState.log("[#$jobId] tikwm ответил блокировкой — пауза 15 мин")
-                        break
-                    }
+                    if (isTikTokBlockMsg(msg)) blockedMsg = msg
                 }
             }
+            if (blockedMsg != null) noteTikwmBlocked(jobId, blockedMsg)
         }
         try {
             val data = fetchViaTikTokWeb(resolved, jobId)
@@ -811,10 +919,14 @@ class BotEngine(private val ctx: Context) {
                 val errMsg = root.optJSONObject("error")?.optString("error_message")
                     ?: "HTTP ${resp.code}: $raw".take(160)
                 val low = errMsg.lowercase(Locale.US)
-                if (listOf("limit", "quota", "daily", "invalid", "token", "authorized", "901", "900").any { low.contains(it) }) {
-                    auddCooldownUntilMs = System.currentTimeMillis() + 3600_000L
+                val isAuthErr = listOf("invalid", "token", "authorized", "900", "910").any { low.contains(it) }
+                val isQuotaErr = listOf("limit", "quota", "daily", "901", "429").any { low.contains(it) }
+                if (isAuthErr || isQuotaErr) {
+                    // v1.5.0: лимит/частота — короткая пауза 5 мин; ошибка ключа — 1 час
+                    val cooldownMs = if (isAuthErr) 3600_000L else 5 * 60_000L
+                    auddCooldownUntilMs = System.currentTimeMillis() + cooldownMs
                     BotState.auddCooldownUntilMs.value = auddCooldownUntilMs
-                    BotState.log("[#$jobId] AudD поставлен на паузу на 1 час (лимит/ключ): $errMsg")
+                    BotState.log("[#$jobId] AudD на паузе ${cooldownMs / 60_000} мин (${if (isAuthErr) "ключ" else "лимит"}): $errMsg")
                 } else {
                     BotState.log("[#$jobId] AudD ошибка: $errMsg")
                 }
@@ -874,7 +986,27 @@ class BotEngine(private val ctx: Context) {
 
     private fun sendOrUpdateQueueSummary(cfg: BotConfig, chatId: String, replyToMsgId: Long) {
         val pending = QueueStore.pendingForChat(chatId)
-        if (pending.isEmpty()) return
+        if (pending.isEmpty()) {
+            val emptyText = "📭 Очередь пуста. Пришли новые ссылки TikTok!"
+            val oldEmptyId = summaryPrefs.getLong(chatId, 0L)
+            if (oldEmptyId > 0L && tgEditStatus(cfg, chatId, oldEmptyId, emptyText, removeKeyboard = true)) {
+                summaryPrefs.edit().remove(chatId).apply()
+                return
+            }
+            if (cfg.botToken.isNotBlank()) {
+                runCatching {
+                    tgPost(
+                        cfg.botToken,
+                        "sendMessage",
+                        JSONObject()
+                            .put("chat_id", chatId)
+                            .put("text", emptyText)
+                            .put("reply_to_message_id", replyToMsgId)
+                    )
+                }
+            }
+            return
+        }
         val preview = pending.take(5).mapIndexed { idx, it ->
             val d = if (it.durationSec > 0) " (${it.durationSec / 60}:%02d)".format(it.durationSec % 60) else ""
             "${idx + 1}. ${it.artist} — ${it.title}$d"
@@ -944,14 +1076,22 @@ class BotEngine(private val ctx: Context) {
         }
     }
 
-    fun scanToQueue(url: String, chatId: String, userId: String, msgId: Long): QueueItem {
+    fun scanToQueue(
+        url: String,
+        chatId: String,
+        userId: String,
+        msgId: Long,
+        onProgress: ((String) -> Unit)? = null,
+    ): QueueItem {
         val jobId = makeJobId()
         val cfg = BotConfig.load(ctx)
         BotState.setActivity("Сканирую превью (#$jobId)...")
+        onProgress?.invoke("🔍 Читаю данные ролика (#$jobId)…")
         val data = fetchTikTokAudio(url, jobId, cfg)
         val musicInfo = data.optJSONObject("music_info")
         val audioUrl = data.optString("music").ifBlank { musicInfo?.optString("play") ?: "" }
         // v1.4.5: пробуем кандидатов обычным GET, логируем причину по каждому (диагностика)
+        onProgress?.invoke("🎬 Проверяю видео (#$jobId)…")
         val videoCands = videoCandidatesFrom(data)
         var playableVideo: String? = null
         val probeDetails = mutableListOf<String>()
@@ -988,6 +1128,7 @@ class BotEngine(private val ctx: Context) {
         var officialSec = 0
         if (cfg.recognizeTracks && audioUrl.isNotBlank() && ShazamNative.isAvailable()) {
             BotState.setActivity("Определяю трек (#$jobId)...")
+            onProgress?.invoke("🎧 Определяю трек (#$jobId)…")
             val prefix = runCatching { downloadPrefixBytes(audioUrl, 1_800_000) }.getOrNull()
             if (prefix != null && prefix.isNotEmpty()) {
                 val rec = runCatching { recognizeWithShazamNative(prefix, jobId) }.getOrNull()
@@ -1176,14 +1317,23 @@ class BotEngine(private val ctx: Context) {
         }
     }
 
-    fun processQueueItem(cfg: BotConfig, item: QueueItem, sendToTelegram: Boolean = true) {
+    fun processQueueItem(cfg: BotConfig, item: QueueItem, sendToTelegram: Boolean = true, statusMsgId: Long = 0L): Boolean {
         val jobId = item.jobId
+        val canStatus = sendToTelegram && cfg.botToken.isNotBlank() && item.chatId.isNotBlank() && statusMsgId > 0L
+        fun setStatus(text: String) {
+            if (canStatus) tgEditStatus(cfg, item.chatId, statusMsgId, text)
+        }
         QueueStore.update(ctx, item.id) { it.copy(status = QueueStatus.WORKING, errorNote = "") }
         BotState.setActivity("Скачиваю звук (#$jobId)...")
+        setStatus("⬇️ Скачиваю звук (#$jobId)…")
+        if (sendToTelegram) tgTyping(cfg, item.chatId)
+        var ok = false
 
         try {
-            // Re-fetch fresh CDN link if empty or older than 20 minutes
-            val fresh = if (item.audioUrl.isBlank() || System.currentTimeMillis() - item.addedAtMs > 20 * 60_000L) {
+            // v1.5.0: обновляем ссылку по последнему обновлению, а не по времени добавления
+            val lastRefresh = maxOf(item.updatedAtMs, item.addedAtMs)
+            val fresh = if (item.audioUrl.isBlank() || System.currentTimeMillis() - lastRefresh > 15 * 60_000L) {
+                setStatus("🔄 Обновляю ссылку (#$jobId)…")
                 refreshStreamUrls(item)
             } else {
                 item
@@ -1209,6 +1359,7 @@ class BotEngine(private val ctx: Context) {
 
                 if (cfg.recognizeTracks && !fresh.recognized) {
                     BotState.setActivity("Определяю трек (#$jobId)...")
+                    setStatus("🎧 Определяю трек (#$jobId)…")
                     // Multi-window sampling: start at 30% (hook/chorus), fallback to 0% (beginning)
                     val midSample = readSampleWindow(tmpAudioFile, 1_800_000, 0.30)
                     val headSample = readPrefixBytes(tmpAudioFile, 1_800_000)
@@ -1279,6 +1430,7 @@ class BotEngine(private val ctx: Context) {
                             BotState.log("[#$jobId] $fragmentNote")
                         }
 
+                        setStatus("💿 Ищу полную версию (#$jobId)…")
                         fullTrackNote = fullTrackStage(cfg, item, artist, title, officialSec, jobId, fileName)
                     }
                 }
@@ -1289,6 +1441,7 @@ class BotEngine(private val ctx: Context) {
                         fragmentNote = "⏱ Фрагмент TikTok (${fmtDur(fresh.durationSec)} из ${fmtDur(officialSec)})"
                     }
                     markup = buildButtons(TrackRecognition(source = "scan", title = title, artist = artist, album = album, coverUrl = coverUrl))
+                    setStatus("💿 Ищу полную версию (#$jobId)…")
                     fullTrackNote = fullTrackStage(cfg, item, artist, title, officialSec, jobId, fileName)
                 }
 
@@ -1312,6 +1465,8 @@ class BotEngine(private val ctx: Context) {
                     }
 
                     BotState.setActivity("Отправляю MP3 (#$jobId)...")
+                    setStatus("📤 Отправляю MP3 (#$jobId)…")
+                    tgTyping(cfg, fresh.chatId, "upload_document")
                     sentMsgId = tgSendAudioFile(
                         token = cfg.botToken,
                         chatId = fresh.chatId,
@@ -1345,9 +1500,11 @@ class BotEngine(private val ctx: Context) {
                     errorNote = "",
                 )
             }
+            ok = true
         } catch (err: Throwable) {
             BotState.recordError(ctx)
             val human = humanizeError(err)
+            setStatus("😔 Не получилось (#$jobId)")
             BotState.log("[#$jobId] Тех. ошибка: ${err.message}")
             QueueStore.update(ctx, item.id) {
                 it.copy(status = QueueStatus.ERROR, errorNote = human)
@@ -1367,6 +1524,31 @@ class BotEngine(private val ctx: Context) {
         } finally {
             if (BotState.running.value) {
                 BotState.setActivity("Онлайн • жду ссылки TikTok")
+            }
+        }
+        return ok
+    }
+
+    /** v1.5.0: после пакетной загрузки — либо обновить очередь с кнопками, либо показать итог. */
+    private fun finishQueueBatch(cfg: BotConfig, chatId: String, replyToMsgId: Long, statusMsgId: Long, sent: Int, total: Int) {
+        val left = QueueStore.pendingForChat(chatId)
+        if (left.isNotEmpty()) {
+            sendOrUpdateQueueSummary(cfg, chatId, replyToMsgId)
+            return
+        }
+        summaryPrefs.edit().remove(chatId).apply()
+        val failed = (total - sent).coerceAtLeast(0)
+        val text = if (failed == 0) "✅ Готово: отправлено $sent" else "✅ Готово: отправлено $sent из $total, ошибок: $failed"
+        if (!tgEditStatus(cfg, chatId, statusMsgId, text, removeKeyboard = true)) {
+            runCatching {
+                tgPost(
+                    cfg.botToken,
+                    "sendMessage",
+                    JSONObject()
+                        .put("chat_id", chatId)
+                        .put("text", text)
+                        .put("reply_to_message_id", replyToMsgId)
+                )
             }
         }
     }
@@ -1391,6 +1573,7 @@ class BotEngine(private val ctx: Context) {
         when (data) {
             "q:all" -> {
                 val pending = QueueStore.pendingForChat(chatId).reversed()
+                val statusMsgId = msg.optLong("message_id")
                 runCatching {
                     tgPost(
                         cfg.botToken,
@@ -1400,10 +1583,28 @@ class BotEngine(private val ctx: Context) {
                             .put("text", if (pending.isEmpty()) "Очередь пуста" else "Начинаю загрузку (${pending.size})...")
                     )
                 }
-                pending.forEach { processQueueItem(cfg, it, sendToTelegram = true) }
+                if (pending.isEmpty()) {
+                    tgEditStatus(cfg, chatId, statusMsgId, "📭 Очередь пуста. Пришли новые ссылки TikTok!", removeKeyboard = true)
+                    summaryPrefs.edit().remove(chatId).apply()
+                    return
+                }
+                tgTyping(cfg, chatId)
+                var sent = 0
+                pending.forEachIndexed { index, item ->
+                    tgEditStatus(
+                        cfg,
+                        chatId,
+                        statusMsgId,
+                        "⏳ Скачиваю ${index + 1} из ${pending.size}: ${item.artist} — ${item.title}",
+                        removeKeyboard = true
+                    )
+                    if (processQueueItem(cfg, item, sendToTelegram = true, statusMsgId = statusMsgId)) sent++
+                }
+                finishQueueBatch(cfg, chatId, statusMsgId, statusMsgId, sent, pending.size)
             }
             "q:last" -> {
                 val latest = QueueStore.pendingForChat(chatId).firstOrNull()
+                val statusMsgId = msg.optLong("message_id")
                 runCatching {
                     tgPost(
                         cfg.botToken,
@@ -1413,7 +1614,15 @@ class BotEngine(private val ctx: Context) {
                             .put("text", if (latest == null) "Очередь пуста" else "Загружаю последний трек...")
                     )
                 }
-                if (latest != null) processQueueItem(cfg, latest, sendToTelegram = true)
+                if (latest == null) {
+                    tgEditStatus(cfg, chatId, statusMsgId, "📭 Очередь пуста. Пришли новые ссылки TikTok!", removeKeyboard = true)
+                    summaryPrefs.edit().remove(chatId).apply()
+                    return
+                }
+                tgTyping(cfg, chatId)
+                tgEditStatus(cfg, chatId, statusMsgId, "⏳ Скачиваю: ${latest.artist} — ${latest.title}", removeKeyboard = true)
+                val ok = processQueueItem(cfg, latest, sendToTelegram = true, statusMsgId = statusMsgId)
+                finishQueueBatch(cfg, chatId, statusMsgId, statusMsgId, if (ok) 1 else 0, 1)
             }
             "q:clear" -> {
                 val removed = QueueStore.clearPendingForChat(ctx, chatId)
@@ -1425,15 +1634,8 @@ class BotEngine(private val ctx: Context) {
                             .put("callback_query_id", cbId)
                             .put("text", "Очередь очищена ($removed)")
                     )
-                    tgPost(
-                        cfg.botToken,
-                        "editMessageText",
-                        JSONObject()
-                            .put("chat_id", chatId)
-                            .put("message_id", msg.optLong("message_id"))
-                            .put("text", "🗑 Очередь очищена. Пришли новые ссылки TikTok!")
-                    )
                 }
+                tgEditStatus(cfg, chatId, msg.optLong("message_id"), "🗑 Очередь очищена. Пришли новые ссылки TikTok!", removeKeyboard = true)
                 summaryPrefs.edit().remove(chatId).apply()
             }
         }
@@ -1463,14 +1665,31 @@ class BotEngine(private val ctx: Context) {
             return
         }
 
-        if (text.startsWith("/start")) {
-            tgPost(
-                cfg.botToken,
-                "sendMessage",
-                JSONObject()
-                    .put("chat_id", chatId)
-                    .put("text", "Привет! Присылай ссылки на TikTok — я сложу их в очередь с превью, и ты сможешь скачать нужные MP3 кнопкой ниже или прямо в приложении 🎵")
-            )
+        val chatType = chat.optString("type", "private")
+        val cmd = text.substringBefore(' ').substringBefore('@').lowercase(Locale.US)
+        if (cmd == "/start") {
+            runCatching {
+                tgPost(
+                    cfg.botToken,
+                    "sendMessage",
+                    JSONObject()
+                        .put("chat_id", chatId)
+                        .put("text", "Привет! Присылай ссылки на TikTok — я сложу их в очередь с превью, и ты сможешь скачать нужные MP3 кнопкой ниже или прямо в приложении 🎵\n\n/status — проверить, что бот работает • /help — справка")
+                        .put("reply_to_message_id", msgId)
+                )
+            }
+            return
+        }
+        if (cmd == "/status" || cmd == "/ping") {
+            sendStatusMessage(cfg, chatId, msgId)
+            return
+        }
+        if (cmd == "/queue") {
+            sendOrUpdateQueueSummary(cfg, chatId, msgId)
+            return
+        }
+        if (cmd == "/help") {
+            sendHelpMessage(cfg, chatId, msgId)
             return
         }
 
@@ -1494,24 +1713,63 @@ class BotEngine(private val ctx: Context) {
             }
         }
         val urls = rawUrls.toList()
-        if (urls.isEmpty()) return
+        if (urls.isEmpty()) {
+            // v1.5.0: в личке подсказываем, в группах молчим, чтобы не спамить
+            if (chatType == "private") {
+                runCatching {
+                    tgPost(
+                        cfg.botToken,
+                        "sendMessage",
+                        JSONObject()
+                            .put("chat_id", chatId)
+                            .put("text", "Пришли ссылку на TikTok 🎵\n\n/status — проверить, что бот работает • /help — справка")
+                            .put("reply_to_message_id", msgId)
+                    )
+                }
+            }
+            return
+        }
 
         UserStore.recordLinks(ctx, userId, urls.size)
         if (urls.size > 1) {
             BotState.log("Найдено ссылок в одном сообщении: ${urls.size}")
+        }
+        tgTyping(cfg, chatId)
+
+        // v1.5.0: мгновенный отклик в Telegram — статус-сообщение, которое правится по ходу
+        var statusMsgId = 0L
+        if (cfg.replyStatus) {
+            val ack = if (urls.size > 1) "⏳ Принял ссылок: ${urls.size}. Разбираю…" else "⏳ Принял ссылку. Разбираю…"
+            runCatching {
+                val res = tgPost(
+                    cfg.botToken,
+                    "sendMessage",
+                    JSONObject()
+                        .put("chat_id", chatId)
+                        .put("text", ack)
+                        .put("reply_to_message_id", msgId)
+                )
+                statusMsgId = res.optJSONObject("result")?.optLong("message_id") ?: 0L
+            }
+        }
+        fun setStatus(text: String) {
+            if (cfg.replyStatus && statusMsgId > 0L) tgEditStatus(cfg, chatId, statusMsgId, text)
         }
 
         var addedCount = 0
         val failedUrls = mutableListOf<String>()
         try {
             for ((idx, url) in urls.withIndex()) {
-                // v1.4.1: пауза между ссылками, чтобы TikTok не банил подключение
-                if (idx > 0) Thread.sleep(3500L + rnd.nextInt(2500))
+                if (urls.size > 1) setStatus("🔍 Сканирую ${idx + 1} из ${urls.size}…")
                 try {
-                    val item = scanToQueue(url, chatId, userId, msgId)
+                    val item = scanToQueue(url, chatId, userId, msgId) { progress ->
+                        setStatus(if (urls.size > 1) "$progress (${idx + 1}/${urls.size})" else progress)
+                    }
                     addedCount++
                     if (!cfg.queueMode || cfg.autoProcess) {
-                        processQueueItem(cfg, item, sendToTelegram = true)
+                        processQueueItem(cfg, item, sendToTelegram = true, statusMsgId = if (cfg.replyStatus) statusMsgId else 0L)
+                    } else {
+                        setStatus("✅ Добавлено: ${item.artist} — ${item.title}")
                     }
                 } catch (err: Throwable) {
                     BotState.recordError(ctx)
@@ -1519,6 +1777,7 @@ class BotEngine(private val ctx: Context) {
                     val jobId = makeJobId()
                     failedUrls.add(url)
                     BotState.log("[#$jobId] Ошибка сканирования: ${err.message}")
+                    setStatus("😔 Не удалось прочитать ролик")
                     if (urls.size == 1) {
                         val human = humanizeError(err)
                         val detail = (err.message ?: "").trim().take(200)
@@ -1542,7 +1801,7 @@ class BotEngine(private val ctx: Context) {
                     }
                 }
             }
-            if (cfg.queueMode && addedCount > 0) {
+            if (cfg.queueMode && addedCount > 0 && QueueStore.pendingForChat(chatId).isNotEmpty()) {
                 sendOrUpdateQueueSummary(cfg, chatId, msgId)
             }
             if (urls.size > 1 && failedUrls.isNotEmpty()) {
@@ -1559,6 +1818,7 @@ class BotEngine(private val ctx: Context) {
                 }
             }
         } finally {
+            if (statusMsgId > 0L) tgDeleteMessage(cfg, chatId, statusMsgId)
             if (BotState.running.value) {
                 BotState.setActivity("Онлайн • жду ссылки TikTok")
             }

@@ -1205,7 +1205,7 @@ class MainActivity : AppCompatActivity() {
                 recognizeTracks = b.recognizeCheck.isChecked,
                 findFullTrack = b.fullTrackCheck.isChecked,
                 auddToken = b.auddTokenInput.text.toString(),
-                replyStatus = true,
+                replyStatus = BotConfig.load(applicationContext).replyStatus,
                 updateRepo = b.updateRepoInput.text.toString(),
                 cobaltApiUrl = b.cobaltUrlInput.text.toString(),
                 cobaltApiKey = b.cobaltKeyInput.text.toString(),
