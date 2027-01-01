@@ -3,6 +3,7 @@ package com.personal.tiktokmp3bot
 import android.content.Context
 import android.net.Uri
 import androidx.documentfile.provider.DocumentFile
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
@@ -33,7 +34,48 @@ data class TrackRecognition(
 class ScanException(message: String, val human: String) : RuntimeException(message)
 
 class BotEngine(private val ctx: Context) {
+    companion object {
+        /** v1.4.6: общий in-memory CookieJar для TikTok web -> CDN (tt_chain_token, ttwid, msToken). */
+        private val cookieStore = java.util.concurrent.ConcurrentHashMap<String, okhttp3.Cookie>()
+
+        val sharedCookieJar: okhttp3.CookieJar = object : okhttp3.CookieJar {
+            override fun saveFromResponse(url: okhttp3.HttpUrl, cookies: List<okhttp3.Cookie>) {
+                for (c in cookies) {
+                    val key = "${c.domain}|${c.name}"
+                    if (c.expiresAt < System.currentTimeMillis()) {
+                        cookieStore.remove(key)
+                    } else {
+                        cookieStore[key] = c
+                    }
+                }
+            }
+
+            override fun loadForRequest(url: okhttp3.HttpUrl): List<okhttp3.Cookie> {
+                val now = System.currentTimeMillis()
+                val host = url.host.lowercase(Locale.US)
+                val isTikTokFamily = host.contains("tiktok") || host.contains("byteoversea") ||
+                    host.contains("ibyteimg") || host.contains("muscdn") || host.contains("ttwstatic")
+                val out = mutableListOf<okhttp3.Cookie>()
+                val it = cookieStore.entries.iterator()
+                while (it.hasNext()) {
+                    val (_, c) = it.next()
+                    if (c.expiresAt < now) { it.remove(); continue }
+                    val cDom = c.domain.lowercase(Locale.US).trimStart('.')
+                    val domMatch = c.matches(url) || (isTikTokFamily && cDom.contains("tiktok"))
+                    if (domMatch) out.add(c)
+                }
+                return out
+            }
+        }
+
+        fun cookieHeaderFor(url: String): String {
+            val httpUrl = runCatching { url.toHttpUrlOrNull() }.getOrNull() ?: return ""
+            return sharedCookieJar.loadForRequest(httpUrl).joinToString("; ") { "${it.name}=${it.value}" }
+        }
+    }
+
     private val client = OkHttpClient.Builder()
+        .cookieJar(sharedCookieJar)
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)
         .build()
@@ -498,14 +540,22 @@ class BotEngine(private val ctx: Context) {
         val out = linkedSetOf<String>()
         val infos = video.optJSONArray("bitrateInfo")
         if (infos != null) {
+            val h264 = linkedSetOf<String>()
+            val other = linkedSetOf<String>()
             for (i in 0 until infos.length()) {
-                val playAddr = infos.optJSONObject(i)?.optJSONObject("PlayAddr") ?: continue
+                val info = infos.optJSONObject(i) ?: continue
+                val codec = info.optString("CodecType", "").lowercase(Locale.US)
+                val isHevc = codec.contains("h265") || codec.contains("hevc") || codec.contains("bytevc1") || codec.contains("265")
+                val playAddr = info.optJSONObject("PlayAddr") ?: continue
                 val urls = playAddr.optJSONArray("UrlList") ?: continue
+                val target = if (isHevc) other else h264
                 for (j in 0 until urls.length()) {
                     val u = urls.optString(j, "").trim()
-                    if (u.startsWith("http")) out.add(u)
+                    if (u.startsWith("http")) target.add(u)
                 }
             }
+            out.addAll(h264)
+            out.addAll(other)
         }
         for (k in listOf("playAddr", "downloadAddr", "playApi", "downloadAddrH265", "playAddrH265")) {
             val u = video.optString(k, "").trim()
@@ -1000,7 +1050,7 @@ class BotEngine(private val ctx: Context) {
                     while (off < 8) { val n = ins.read(head, off, 8 - off); if (n <= 0) break; off += n }
                 }
                 val mp4 = off >= 8 && String(head, 4, 4, Charsets.ISO_8859_1) == "ftyp"
-                val ok = ct.startsWith("video/") || mp4
+                val ok = mp4 || ct.startsWith("video/")
                 ok to "$host: HTTP $code ftyp=$mp4 ct=${ct.substringBefore(';')}"
             }
         }.getOrElse { false to "$host: ${it.javaClass.simpleName}" }
@@ -1033,7 +1083,7 @@ class BotEngine(private val ctx: Context) {
         val videoUrl = freshVideo ?: item.videoUrl
         val coverUrl = musicInfo?.optString("cover")?.ifBlank { null }
             ?: data.optString("cover", item.coverUrl)
-        val updated = item.copy(audioUrl = audioUrl, videoUrl = videoUrl, coverUrl = coverUrl)
+        val updated = item.copy(audioUrl = audioUrl, videoUrl = videoUrl, coverUrl = coverUrl, updatedAtMs = System.currentTimeMillis())
         QueueStore.update(ctx, item.id) { updated }
         return updated
     }

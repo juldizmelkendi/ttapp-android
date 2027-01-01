@@ -817,26 +817,54 @@ class MainActivity : AppCompatActivity() {
         }
         videoContainer.addView(videoView)
 
+        var externalUrl = item.videoUrl.ifBlank { item.audioUrl }.ifBlank { item.tiktokUrl }
+        val btnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = pad / 2 }
+        }
+        val browserBtn = AppCompatButton(this).apply {
+            text = "В браузере"
+            isAllCaps = false
+            setBackgroundResource(R.drawable.bg_btn_secondary)
+            setTextColor(ContextCompat.getColor(context, R.color.accent_solid))
+            layoutParams = LinearLayout.LayoutParams(
+                0,
+                (44 * resources.displayMetrics.density).toInt(),
+                1f
+            ).apply { marginEnd = pad / 2 }
+            stateListAnimator = null
+            setOnClickListener {
+                val target = if (externalUrl.startsWith("http")) externalUrl else item.tiktokUrl
+                runCatching { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(target))) }
+                    .onFailure { Toast.makeText(this@MainActivity, "Не удалось открыть ссылку", Toast.LENGTH_SHORT).show() }
+            }
+        }
         val closeBtn = AppCompatButton(this).apply {
             text = "Закрыть"
             isAllCaps = false
             setBackgroundResource(R.drawable.bg_btn_secondary)
             setTextColor(ContextCompat.getColor(context, R.color.text_primary))
             layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                (44 * resources.displayMetrics.density).toInt()
-            ).apply { topMargin = pad / 2 }
+                0,
+                (44 * resources.displayMetrics.density).toInt(),
+                1f
+            )
             stateListAnimator = null
             setOnClickListener {
                 videoView.stopPlayback()
                 dialog.dismiss()
             }
         }
+        btnRow.addView(browserBtn)
+        btnRow.addView(closeBtn)
 
         root.addView(titleView)
         root.addView(statusView)
         root.addView(videoContainer)
-        root.addView(closeBtn)
+        root.addView(btnRow)
 
         dialog.setContentView(root)
         dialog.window?.setLayout(
@@ -849,6 +877,7 @@ class MainActivity : AppCompatActivity() {
 
         lifecycleScope.launch {
             val previewClient = OkHttpClient.Builder()
+                .cookieJar(BotEngine.sharedCookieJar)
                 .connectTimeout(15, TimeUnit.SECONDS)
                 .readTimeout(60, TimeUnit.SECONDS)
                 .followRedirects(true)
@@ -859,7 +888,7 @@ class MainActivity : AppCompatActivity() {
                     val now = System.currentTimeMillis()
                     var refreshed = false
                     var fresh = item
-                    if (item.videoUrl.isBlank() || item.audioUrl.isBlank() || now - item.addedAtMs > 20 * 60_000L) {
+                    if (item.videoUrl.isBlank() || item.audioUrl.isBlank() || now - maxOf(item.updatedAtMs, item.addedAtMs) > 15 * 60_000L) {
                         // ошибка обновления не должна ломать превью — играем тем, что уже есть
                         fresh = runCatching { engine.refreshStreamUrls(item) }.getOrDefault(item)
                         refreshed = true
@@ -900,7 +929,18 @@ class MainActivity : AppCompatActivity() {
                     statusView.text = "Не удалось получить ссылку на видео"
                     return@launch
                 }
-                videoView.setVideoURI(Uri.parse(streamUrl))
+                externalUrl = streamUrl
+                val streamHeaders = mutableMapOf(
+                    "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                    "Accept" to "*/*",
+                )
+                val shost = runCatching { Uri.parse(streamUrl).host?.lowercase() ?: "" }.getOrDefault("")
+                if (shost.contains("tiktok") || shost.contains("byteoversea") || shost.contains("ibyteimg")) {
+                    streamHeaders["Referer"] = "https://www.tiktok.com/"
+                }
+                val ck = BotEngine.cookieHeaderFor(streamUrl)
+                if (ck.isNotBlank()) streamHeaders["Cookie"] = ck
+                videoView.setVideoURI(Uri.parse(streamUrl), streamHeaders)
                 videoView.setOnPreparedListener {
                     statusView.text = "Потоковый предпросмотр"
                     videoView.start()
@@ -941,7 +981,10 @@ class MainActivity : AppCompatActivity() {
             .build()
         return try {
             client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return null
+                if (!resp.isSuccessful) {
+                    BotState.log("[#$safeJob] Превью $kind HTTP ${resp.code} ($host)")
+                    return null
+                }
                 val body = resp.body ?: return null
                 if (body.contentLength() > limit) return null
                 var total = 0L
