@@ -1,0 +1,22 @@
+# ste.yaml — конфиг ASD-STE100 для проекта (язык: русский рабочий / английский гейт)
+# Используется формальным EN-валидатором (probelabs/ste) в будущем гейте.
+# Самодостаточный baseline-линтер: scripts/ste_lint.py.
+technical_names:
+  - TikTok
+  - Shazam
+  - AudD
+  - Kotlin
+  - Rust
+  - JNI
+  - LAN
+  - MP3
+  - CDN
+  - Telegram
+  - Gradle
+  - GitHub
+limits:
+  procedural_sentence_words: 20
+  descriptive_sentence_words: 25
+severity:
+  approved-words: error
+  sentence-length: warning
