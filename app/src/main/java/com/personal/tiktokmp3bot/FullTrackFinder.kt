@@ -196,11 +196,41 @@ object FullTrackFinder {
     ): Pair<File, String>? = when (source) {
         "zaycev" -> downloadZaycev(ctx, c, jobId)
         "musify" -> downloadMusify(ctx, c, jobId)
-        "soundcloud" -> downloadSoundcloud(ctx, c, jobId)
+        "soundcloud" -> downloadWithCobaltFallback(ctx, c, jobId, cobaltApiUrl, cobaltApiKey) {
+            downloadSoundcloud(ctx, c, jobId)
+        }
         "archive" -> downloadToTemp(ctx, c.url, jobId, "archive")
-        "piped" -> downloadPiped(ctx, c, jobId)
+        "piped" -> downloadWithCobaltFallback(ctx, c, jobId, cobaltApiUrl, cobaltApiKey) {
+            downloadPiped(ctx, c, jobId)
+        }
         "cobalt" -> downloadCobalt(ctx, c, jobId, cobaltApiUrl, cobaltApiKey)
         else -> null
+    }
+
+    /** v1.6.0: SoundCloud и Piped часто не отдают прямой поток — пробуем скачать через Cobalt по ссылке кандидата. */
+    private fun downloadWithCobaltFallback(
+        ctx: Context,
+        c: Candidate,
+        jobId: String,
+        cobaltApiUrl: String,
+        cobaltApiKey: String,
+        primary: () -> Pair<File, String>?,
+    ): Pair<File, String>? {
+        val direct = try {
+            primary()
+        } catch (e: Throwable) {
+            if (cobaltApiUrl.isBlank()) throw e
+            BotState.log("[#$jobId] Full: прямое скачивание не удалось (${e.message?.take(60)}), пробую cobalt")
+            null
+        }
+        if (direct != null) return direct
+        if (cobaltApiUrl.isBlank()) return null
+        val srcUrl = when {
+            c.url.startsWith("http") -> c.url
+            c.yt -> "https://www.youtube.com/watch?v=${c.id}"
+            else -> return null
+        }
+        return downloadCobalt(ctx, c.copy(url = srcUrl), jobId, cobaltApiUrl, cobaltApiKey)
     }
 
     // ── Shared helpers ───────────────────────────────────────────────────────
@@ -665,6 +695,7 @@ object FullTrackFinder {
             .url(base)
             .header("Accept", "application/json")
             .header("Content-Type", "application/json")
+            .header("User-Agent", BROWSER_UA)
         if (apiKey.isNotBlank()) rb.header("Authorization", "Api-Key ${apiKey.trim()}")
         val req = rb.post(body.toString().toRequestBody(jsonType)).build()
         val dlUrl = http.newCall(req).execute().use { resp ->

@@ -1,5 +1,15 @@
 # Changelog — TikTok MP3 Bot (Android)
 
+## v1.6.0 — 2027-01-01
+### Added
+- **Полная версия в Telegram (`BotEngine.kt`)**: если найден полный трек (до 50 МБ), в чат отправляется он, а не фрагмент TikTok; подпись `💿 Полная версия (источник)`. Фрагмент — только запасной вариант.
+- **Cobalt из GitHub Secrets (`BotConfig.kt`, `app/build.gradle.kts`, workflow)**: `COBALT_API_URL` и `COBALT_API_KEY` попадают в `BuildConfig`; поля в приложении работают как override.
+- **Cobalt-фолбэк для SoundCloud и Piped (`FullTrackFinder.kt`)**: при неудаче прямого скачивания кандидат качается через Cobalt.
+- **Запись звука (резерв)**: `TrackRecorder.kt` + карточка в «Продвинутом» — запись с микрофона в `.m4a`, кнопки «Записать» / «Стоп» / «Поделиться».
+- **CI на pull request** и README с инструкцией по секретам.
+### Changed
+- Версия 1.6.0 (versionCode 13); подсказки в интерфейсе обновлены.
+
 ## v1.5.0 — 2027-01-01
 ### Added
 - **Отклик в Telegram (`BotEngine.kt`)**: статус-сообщение с пошаговым прогрессом для ссылок и кнопок очереди, `sendChatAction` («печатает…»), удаление статуса после ответа.

@@ -1266,15 +1266,21 @@ class BotEngine(private val ctx: Context) {
         return updated
     }
 
-    /** Shared full-track stage: hand off to PC when online, otherwise search+download locally. Returns a caption note. */
-    private fun fullTrackStage(cfg: BotConfig, item: QueueItem, artist: String, title: String, officialSec: Int, jobId: String, fileName: String): String {
-        if (!cfg.findFullTrack || artist.isBlank() || title.isBlank()) return ""
+    private data class FullStageResult(
+        val note: String = "",
+        val fullFile: File? = null,
+        val source: String = "",
+    )
+
+    /** Shared full-track stage: hand off to PC when online, otherwise search+download locally. */
+    private fun fullTrackStage(cfg: BotConfig, item: QueueItem, artist: String, title: String, officialSec: Int, jobId: String, fileName: String): FullStageResult {
+        if (!cfg.findFullTrack || artist.isBlank() || title.isBlank()) return FullStageResult()
         if (LanSyncClient.peerOnline.value) {
             QueueStore.update(ctx, item.id) {
                 it.copy(fullTrackStatus = "pending", officialDurationSec = officialSec, fullTrackNote = "Задача передана ПК")
             }
             BotState.log("[#$jobId] Полная версия: задача передана ПК")
-            return "💿 Полная версия: задача передана ПК"
+            return FullStageResult("💿 Полная версия: задача передана ПК")
         }
         BotState.setActivity("Ищу полную версию (#$jobId)...")
         val outcome = runCatching {
@@ -1290,7 +1296,6 @@ class BotEngine(private val ctx: Context) {
         val attempts = outcome?.attempts ?: ""
         return if (full != null) {
             val fullUri = saveFileCopyToFolder(cfg.saveTreeUri, "Full - $fileName", full.file, jobId)
-            if (fullUri.isNotBlank()) full.file.delete()
             QueueStore.update(ctx, item.id) {
                 it.copy(
                     fullTrackStatus = "done",
@@ -1303,8 +1308,8 @@ class BotEngine(private val ctx: Context) {
                     fullTrackAttempts = attempts,
                 )
             }
-            BotState.log("[#$jobId] Полная версия сохранена (${full.source}): ${full.durationSec}с. Источники: $attempts")
-            "💿 Полная версия сохранена (${full.source})"
+            BotState.log("[#$jobId] Полная версия готова (${full.source}): ${full.durationSec}с. Источники: $attempts")
+            FullStageResult("💿 Полная версия (${full.source})", full.file, full.source)
         } else {
             val note = if (attempts.isBlank()) "Полная версия не найдена" else "Полная версия не найдена: $attempts"
             QueueStore.update(ctx, item.id) {
@@ -1316,7 +1321,7 @@ class BotEngine(private val ctx: Context) {
                 )
             }
             BotState.log("[#$jobId] Полная версия не найдена. Источники: $attempts")
-            "💿 $note"
+            FullStageResult("💿 $note")
         }
     }
 
@@ -1329,8 +1334,9 @@ class BotEngine(private val ctx: Context) {
         val cfg = BotConfig.load(ctx)
         val officialSec = if (item.officialDurationSec > 0) item.officialDurationSec
             else runCatching { fetchOfficialDurationSec(item.artist, item.title) }.getOrDefault(0)
-        val note = fullTrackStage(cfg, item, item.artist, item.title, officialSec, item.jobId, safeFileName(item.artist, item.title))
-        BotState.log("[#${item.jobId}] Full retry: $note")
+        val stage = fullTrackStage(cfg, item, item.artist, item.title, officialSec, item.jobId, safeFileName(item.artist, item.title))
+        stage.fullFile?.delete()
+        BotState.log("[#${item.jobId}] Full retry: ${stage.note}")
     }
 
     /** v1.2: stream only the first [maxBytes] of a remote audio file (for scan-time recognition). */
@@ -1386,6 +1392,8 @@ class BotEngine(private val ctx: Context) {
             var sentMsgId = 0L
 
             val tmpAudioFile = downloadToTempFile(fresh.audioUrl, jobId)
+            var fullTrackFile: File? = null
+            var fullTrackSource = ""
             try {
                 var fileName = safeFileName(artist, title)
 
@@ -1468,7 +1476,10 @@ class BotEngine(private val ctx: Context) {
                         }
 
                         setStatus("💿 Ищу полную версию (#$jobId)…")
-                        fullTrackNote = fullTrackStage(cfg, item, artist, title, officialSec, jobId, fileName)
+                        val stage = fullTrackStage(cfg, item, artist, title, officialSec, jobId, fileName)
+                        fullTrackNote = stage.note
+                        fullTrackFile = stage.fullFile
+                        fullTrackSource = stage.source
                     }
                 }
 
@@ -1479,10 +1490,16 @@ class BotEngine(private val ctx: Context) {
                     }
                     markup = buildButtons(TrackRecognition(source = "scan", title = title, artist = artist, album = album, coverUrl = coverUrl))
                     setStatus("💿 Ищу полную версию (#$jobId)…")
-                    fullTrackNote = fullTrackStage(cfg, item, artist, title, officialSec, jobId, fileName)
+                    val stage = fullTrackStage(cfg, item, artist, title, officialSec, jobId, fileName)
+                    fullTrackNote = stage.note
+                    fullTrackFile = stage.fullFile
+                    fullTrackSource = stage.source
                 }
 
-                if (cfg.saveTreeUri.isNotBlank()) {
+                // v1.6.0: если полная версия найдена — отправляем в Telegram её, а не фрагмент TikTok
+                val fullFile = fullTrackFile
+                val usingFull = fullFile != null && fullFile.length() > 0L && fullFile.length() <= 50_000_000L
+                if (!usingFull && cfg.saveTreeUri.isNotBlank()) {
                     savedFileUri = saveFileCopyToFolder(cfg.saveTreeUri, fileName, tmpAudioFile, jobId)
                 }
 
@@ -1494,20 +1511,24 @@ class BotEngine(private val ctx: Context) {
                     val caption = buildString {
                         append("🎵 ").append(artist).append(" — ").append(title)
                         if (album.isNotBlank()) append("\n💿 Альбом: ").append(album)
-                        if (fragmentNote.isNotBlank()) append("\n").append(fragmentNote)
+                        if (usingFull) {
+                            if (fullTrackNote.isNotBlank()) append("\n").append(fullTrackNote)
+                        } else {
+                            if (fragmentNote.isNotBlank()) append("\n").append(fragmentNote)
+                            if (fullTrackNote.isNotBlank()) append("\n").append(fullTrackNote)
+                        }
                         if (altMatchNote.isNotBlank()) append("\n").append(altMatchNote)
-                        if (fullTrackNote.isNotBlank()) append("\n").append(fullTrackNote)
                         append("\n🔗 ").append(fresh.tiktokUrl)
                         if (markup != null) append("\n\nПолная версия на площадках 👇")
                     }
 
                     BotState.setActivity("Отправляю MP3 (#$jobId)...")
-                    setStatus("📤 Отправляю MP3 (#$jobId)…")
+                    setStatus("📤 Отправляю ${if (usingFull) "полную версию" else "MP3"} (#$jobId)…")
                     tgTyping(cfg, fresh.chatId, "upload_document")
                     sentMsgId = tgSendAudioFile(
                         token = cfg.botToken,
                         chatId = fresh.chatId,
-                        audioFile = tmpAudioFile,
+                        audioFile = if (usingFull) fullFile!! else tmpAudioFile,
                         fileName = fileName,
                         title = title,
                         performer = artist,
@@ -1518,10 +1539,11 @@ class BotEngine(private val ctx: Context) {
                     )
                     BotState.recordSent(ctx)
                     UserStore.recordSent(ctx, fresh.userId)
-                    BotState.log("[#$jobId] Отправлено MP3: $fileName")
+                    BotState.log("[#$jobId] Отправлено MP3: $fileName" + if (usingFull) " (полная версия, $fullTrackSource)" else "")
                 }
             } finally {
                 tmpAudioFile.delete()
+                fullTrackFile?.delete()
             }
 
             QueueStore.update(ctx, item.id) {
