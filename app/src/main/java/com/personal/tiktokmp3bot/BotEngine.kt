@@ -16,6 +16,8 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URLEncoder
 import java.security.MessageDigest
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.TimeUnit
@@ -261,52 +263,92 @@ class BotEngine(private val ctx: Context) {
         return if (h > 0) "${h}ч ${m}м" else "${m}м"
     }
 
-    private fun sendStatusMessage(cfg: BotConfig, chatId: String, replyToMsgId: Long) {
-        if (cfg.botToken.isBlank() || chatId.isBlank()) return
+    // v1.5.0: меню в Telegram вместо команд
+    private fun buildMenuText(): String =
+        "🎵 TikTok MP3 Bot\n\n" +
+            "Пришли ссылку на TikTok — сложу её в очередь с превью.\n" +
+            "Выбери действие кнопкой ниже 👇"
+
+    private fun buildMenuKeyboard(): JSONObject {
+        val row1 = JSONArray()
+            .put(JSONObject().put("text", "📊 Статус").put("callback_data", "m:status"))
+            .put(JSONObject().put("text", "📥 Очередь").put("callback_data", "m:queue"))
+        val row2 = JSONArray()
+            .put(JSONObject().put("text", "❓ Помощь").put("callback_data", "m:help"))
+        return JSONObject().put("inline_keyboard", JSONArray().put(row1).put(row2))
+    }
+
+    private fun buildBackMenuKeyboard(): JSONObject {
+        val row = JSONArray()
+            .put(JSONObject().put("text", "⬅️ Меню").put("callback_data", "m:menu"))
+        return JSONObject().put("inline_keyboard", JSONArray().put(row))
+    }
+
+    private fun buildStatusKeyboard(): JSONObject {
+        val row1 = JSONArray()
+            .put(JSONObject().put("text", "🔄 Обновить").put("callback_data", "m:status"))
+        val row2 = JSONArray()
+            .put(JSONObject().put("text", "⬅️ Меню").put("callback_data", "m:menu"))
+        return JSONObject().put("inline_keyboard", JSONArray().put(row1).put(row2))
+    }
+
+    private fun buildStatusText(chatId: String): String {
         val pending = QueueStore.pendingForChat(chatId).size
         val globalPending = QueueStore.pendingAll().size
         val uptimeMs = BotState.startedAtMs.value.let { if (it > 0L) System.currentTimeMillis() - it else 0L }
-        val text = buildString {
-            append("✅ Бот работает\n")
-            append("• В очереди: ").append(pending)
+        val time = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
+        return buildString {
+            append("📊 Статус бота\n")
+            append("• Состояние: ").append(if (BotState.running.value) "✅ онлайн" else "⏸ остановлен")
+            append("\n• В очереди: ").append(pending)
             if (globalPending > pending) append(" (всего у всех: ").append(globalPending).append(")")
             append("\n• Отправлено MP3: ").append(BotState.sentCount.value)
             append("\n• Распознано треков: ").append(BotState.recognizedCount.value)
             append("\n• Сейчас: ").append(BotState.lastActivity.value)
             if (uptimeMs > 0L) append("\n• В сети: ").append(fmtUptime(uptimeMs))
-            append("\n\n/queue — показать очередь • /help — справка")
-        }
-        runCatching {
-            tgPost(
-                cfg.botToken,
-                "sendMessage",
-                JSONObject()
-                    .put("chat_id", chatId)
-                    .put("text", text)
-                    .put("reply_to_message_id", replyToMsgId)
-            )
+            append("\n• Обновлено: ").append(time)
         }
     }
 
-    private fun sendHelpMessage(cfg: BotConfig, chatId: String, replyToMsgId: Long) {
-        if (cfg.botToken.isBlank() || chatId.isBlank()) return
-        val text = "Что умею:\n" +
+    private fun buildHelpText(): String =
+        "❓ Что умею\n" +
             "• Пришли ссылку TikTok — сложу в очередь с превью\n" +
             "• Кнопки под очередью: скачать все / только последний / очистить\n" +
-            "• Автопилот — сразу скачивать MP3 без кнопок\n\n" +
-            "Команды:\n" +
-            "/queue — показать очередь\n" +
-            "/status или /ping — проверить, что бот работает\n" +
-            "/help — эта справка"
+            "• Автопилот — сразу скачивать MP3 без кнопок\n" +
+            "• После ссылки показываю статус: читаю ролик → ищу трек → отправляю MP3\n\n" +
+            "Кнопка «📊 Статус» покажет, что бот работает."
+
+    /** v1.5.0: показать экран меню в том же сообщении; если не вышло — прислать новое. */
+    private fun showMenuScreen(
+        cfg: BotConfig,
+        chatId: String,
+        messageId: Long,
+        text: String,
+        keyboard: JSONObject,
+        replyToMsgId: Long = 0L,
+    ) {
+        if (cfg.botToken.isBlank() || chatId.isBlank()) return
+        if (messageId > 0L) {
+            val res = runCatching {
+                tgPost(
+                    cfg.botToken,
+                    "editMessageText",
+                    JSONObject()
+                        .put("chat_id", chatId)
+                        .put("message_id", messageId)
+                        .put("text", text)
+                        .put("reply_markup", keyboard)
+                )
+            }
+            if (res.isSuccess || res.exceptionOrNull()?.message?.contains("not modified", ignoreCase = true) == true) return
+        }
         runCatching {
-            tgPost(
-                cfg.botToken,
-                "sendMessage",
-                JSONObject()
-                    .put("chat_id", chatId)
-                    .put("text", text)
-                    .put("reply_to_message_id", replyToMsgId)
-            )
+            val body = JSONObject()
+                .put("chat_id", chatId)
+                .put("text", text)
+                .put("reply_markup", keyboard)
+            if (replyToMsgId > 0L) body.put("reply_to_message_id", replyToMsgId)
+            tgPost(cfg.botToken, "sendMessage", body)
         }
     }
 
@@ -981,30 +1023,22 @@ class BotEngine(private val ctx: Context) {
         val row2 = JSONArray()
             .put(JSONObject().put("text", "🎵 Только последний").put("callback_data", "q:last"))
             .put(JSONObject().put("text", "🗑 Очистить").put("callback_data", "q:clear"))
-        return JSONObject().put("inline_keyboard", JSONArray().put(row1).put(row2))
+        val row3 = JSONArray()
+            .put(JSONObject().put("text", "⬅️ Меню").put("callback_data", "m:menu"))
+        return JSONObject().put("inline_keyboard", JSONArray().put(row1).put(row2).put(row3))
     }
 
-    private fun sendOrUpdateQueueSummary(cfg: BotConfig, chatId: String, replyToMsgId: Long) {
+    private fun sendOrUpdateQueueSummary(cfg: BotConfig, chatId: String, replyToMsgId: Long, editMessageId: Long = 0L) {
         val pending = QueueStore.pendingForChat(chatId)
         if (pending.isEmpty()) {
             val emptyText = "📭 Очередь пуста. Пришли новые ссылки TikTok!"
-            val oldEmptyId = summaryPrefs.getLong(chatId, 0L)
-            if (oldEmptyId > 0L && tgEditStatus(cfg, chatId, oldEmptyId, emptyText, removeKeyboard = true)) {
-                summaryPrefs.edit().remove(chatId).apply()
-                return
-            }
-            if (cfg.botToken.isNotBlank()) {
-                runCatching {
-                    tgPost(
-                        cfg.botToken,
-                        "sendMessage",
-                        JSONObject()
-                            .put("chat_id", chatId)
-                            .put("text", emptyText)
-                            .put("reply_to_message_id", replyToMsgId)
-                    )
-                }
-            }
+            val row = JSONArray()
+                .put(JSONObject().put("text", "🔄 Обновить").put("callback_data", "m:queue"))
+                .put(JSONObject().put("text", "⬅️ Меню").put("callback_data", "m:menu"))
+            val emptyKb = JSONObject().put("inline_keyboard", JSONArray().put(row))
+            val target = editMessageId.takeIf { it > 0L } ?: summaryPrefs.getLong(chatId, 0L)
+            showMenuScreen(cfg, chatId, target, emptyText, emptyKb, replyToMsgId)
+            summaryPrefs.edit().remove(chatId).apply()
             return
         }
         val preview = pending.take(5).mapIndexed { idx, it ->
@@ -1015,9 +1049,9 @@ class BotEngine(private val ctx: Context) {
         val text = "📥 В очереди треков: ${pending.size}\n\n$preview$more\n\nНажми кнопку ниже или открой вкладку «Очередь» в приложении:"
         val kb = buildQueueKeyboard(pending.size)
 
-        val oldId = summaryPrefs.getLong(chatId, 0L)
+        val oldId = editMessageId.takeIf { it > 0L } ?: summaryPrefs.getLong(chatId, 0L)
         if (oldId > 0L) {
-            val edited = runCatching {
+            val res = runCatching {
                 tgPost(
                     cfg.botToken,
                     "editMessageText",
@@ -1027,8 +1061,11 @@ class BotEngine(private val ctx: Context) {
                         .put("text", text)
                         .put("reply_markup", kb)
                 )
-            }.isSuccess
-            if (edited) return
+            }
+            if (res.isSuccess || res.exceptionOrNull()?.message?.contains("not modified", ignoreCase = true) == true) {
+                summaryPrefs.edit().putLong(chatId, oldId).apply()
+                return
+            }
         }
 
         runCatching {
@@ -1539,18 +1576,7 @@ class BotEngine(private val ctx: Context) {
         summaryPrefs.edit().remove(chatId).apply()
         val failed = (total - sent).coerceAtLeast(0)
         val text = if (failed == 0) "✅ Готово: отправлено $sent" else "✅ Готово: отправлено $sent из $total, ошибок: $failed"
-        if (!tgEditStatus(cfg, chatId, statusMsgId, text, removeKeyboard = true)) {
-            runCatching {
-                tgPost(
-                    cfg.botToken,
-                    "sendMessage",
-                    JSONObject()
-                        .put("chat_id", chatId)
-                        .put("text", text)
-                        .put("reply_to_message_id", replyToMsgId)
-                )
-            }
-        }
+        showMenuScreen(cfg, chatId, statusMsgId, text, buildBackMenuKeyboard(), replyToMsgId)
     }
 
     fun processCallback(cfg: BotConfig, cb: JSONObject) {
@@ -1560,8 +1586,17 @@ class BotEngine(private val ctx: Context) {
         val msg = cb.optJSONObject("message") ?: return
         val chat = msg.optJSONObject("chat") ?: return
         val chatId = chat.optLong("id").toString()
+        val msgId = msg.optLong("message_id")
         val userId = from?.optLong("id")?.toString() ?: chatId
         val username = from?.optString("username")?.ifBlank { chat.optString("username", "") } ?: ""
+
+        fun answer(text: String = "") {
+            runCatching {
+                val body = JSONObject().put("callback_query_id", cbId)
+                if (text.isNotBlank()) body.put("text", text)
+                tgPost(cfg.botToken, "answerCallbackQuery", body)
+            }
+        }
 
         if (!cfg.isAllowed(chatId, userId, username)) {
             runCatching {
@@ -1571,6 +1606,22 @@ class BotEngine(private val ctx: Context) {
         }
 
         when (data) {
+            "m:menu" -> {
+                answer()
+                showMenuScreen(cfg, chatId, msgId, buildMenuText(), buildMenuKeyboard())
+            }
+            "m:status" -> {
+                answer()
+                showMenuScreen(cfg, chatId, msgId, buildStatusText(chatId), buildStatusKeyboard())
+            }
+            "m:queue" -> {
+                answer()
+                sendOrUpdateQueueSummary(cfg, chatId, msgId, msgId)
+            }
+            "m:help" -> {
+                answer()
+                showMenuScreen(cfg, chatId, msgId, buildHelpText(), buildBackMenuKeyboard())
+            }
             "q:all" -> {
                 val pending = QueueStore.pendingForChat(chatId).reversed()
                 val statusMsgId = msg.optLong("message_id")
@@ -1584,8 +1635,8 @@ class BotEngine(private val ctx: Context) {
                     )
                 }
                 if (pending.isEmpty()) {
-                    tgEditStatus(cfg, chatId, statusMsgId, "📭 Очередь пуста. Пришли новые ссылки TikTok!", removeKeyboard = true)
                     summaryPrefs.edit().remove(chatId).apply()
+                    sendOrUpdateQueueSummary(cfg, chatId, statusMsgId, statusMsgId)
                     return
                 }
                 tgTyping(cfg, chatId)
@@ -1615,8 +1666,8 @@ class BotEngine(private val ctx: Context) {
                     )
                 }
                 if (latest == null) {
-                    tgEditStatus(cfg, chatId, statusMsgId, "📭 Очередь пуста. Пришли новые ссылки TikTok!", removeKeyboard = true)
                     summaryPrefs.edit().remove(chatId).apply()
+                    sendOrUpdateQueueSummary(cfg, chatId, statusMsgId, statusMsgId)
                     return
                 }
                 tgTyping(cfg, chatId)
@@ -1626,18 +1677,11 @@ class BotEngine(private val ctx: Context) {
             }
             "q:clear" -> {
                 val removed = QueueStore.clearPendingForChat(ctx, chatId)
-                runCatching {
-                    tgPost(
-                        cfg.botToken,
-                        "answerCallbackQuery",
-                        JSONObject()
-                            .put("callback_query_id", cbId)
-                            .put("text", "Очередь очищена ($removed)")
-                    )
-                }
-                tgEditStatus(cfg, chatId, msg.optLong("message_id"), "🗑 Очередь очищена. Пришли новые ссылки TikTok!", removeKeyboard = true)
+                answer("Очередь очищена ($removed)")
                 summaryPrefs.edit().remove(chatId).apply()
+                sendOrUpdateQueueSummary(cfg, chatId, msgId, msgId)
             }
+            else -> answer()
         }
     }
 
@@ -1668,28 +1712,18 @@ class BotEngine(private val ctx: Context) {
         val chatType = chat.optString("type", "private")
         val cmd = text.substringBefore(' ').substringBefore('@').lowercase(Locale.US)
         if (cmd == "/start") {
+            // v1.5.0: вместо команд — кнопочное меню
             runCatching {
                 tgPost(
                     cfg.botToken,
                     "sendMessage",
                     JSONObject()
                         .put("chat_id", chatId)
-                        .put("text", "Привет! Присылай ссылки на TikTok — я сложу их в очередь с превью, и ты сможешь скачать нужные MP3 кнопкой ниже или прямо в приложении 🎵\n\n/status — проверить, что бот работает • /help — справка")
+                        .put("text", "Привет! Присылай ссылки на TikTok — я сложу их в очередь с превью, а ты сможешь скачать MP3 кнопкой ниже или прямо в приложении 🎵")
                         .put("reply_to_message_id", msgId)
+                        .put("reply_markup", buildMenuKeyboard())
                 )
             }
-            return
-        }
-        if (cmd == "/status" || cmd == "/ping") {
-            sendStatusMessage(cfg, chatId, msgId)
-            return
-        }
-        if (cmd == "/queue") {
-            sendOrUpdateQueueSummary(cfg, chatId, msgId)
-            return
-        }
-        if (cmd == "/help") {
-            sendHelpMessage(cfg, chatId, msgId)
             return
         }
 
@@ -1714,7 +1748,7 @@ class BotEngine(private val ctx: Context) {
         }
         val urls = rawUrls.toList()
         if (urls.isEmpty()) {
-            // v1.5.0: в личке подсказываем, в группах молчим, чтобы не спамить
+            // v1.5.0: в личке подсказываем и даём меню, в группах молчим, чтобы не спамить
             if (chatType == "private") {
                 runCatching {
                     tgPost(
@@ -1722,8 +1756,9 @@ class BotEngine(private val ctx: Context) {
                         "sendMessage",
                         JSONObject()
                             .put("chat_id", chatId)
-                            .put("text", "Пришли ссылку на TikTok 🎵\n\n/status — проверить, что бот работает • /help — справка")
+                            .put("text", "Пришли ссылку на TikTok 🎵\n\nКнопки ниже — статус бота, очередь и помощь.")
                             .put("reply_to_message_id", msgId)
+                            .put("reply_markup", buildMenuKeyboard())
                     )
                 }
             }
