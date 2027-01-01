@@ -14,6 +14,8 @@ import com.personal.tiktokmp3bot.core.common.ScanException
 import com.personal.tiktokmp3bot.telegram.api.TelegramApi
 import com.personal.tiktokmp3bot.telegram.action.TypingHeartbeat
 import com.personal.tiktokmp3bot.telegram.incoming.MessageCleanup
+import com.personal.tiktokmp3bot.media.Downloader
+import com.personal.tiktokmp3bot.media.FileSaver
 import com.personal.tiktokmp3bot.ingest.resolver.TikTokCookieJar
 import com.personal.tiktokmp3bot.ingest.probe.VideoUrlProbe
 import com.personal.tiktokmp3bot.ingest.sources.TikwmSource
@@ -316,39 +318,8 @@ class BotEngine(private val ctx: Context) {
 
     private fun fmtDur(sec: Int): String = Format.fmtDur(sec)
 
-    private fun saveFileCopyToFolder(treeUriStr: String, fileName: String, audioFile: File, jobId: String): String {
-        if (treeUriStr.isBlank()) return ""
-        runCatching {
-            val treeUri = Uri.parse(treeUriStr)
-            val dir = DocumentFile.fromTreeUri(ctx, treeUri) ?: return ""
-            val md = MessageDigest.getInstance("SHA-256")
-            FileInputStream(audioFile).use { input ->
-                val buf = ByteArray(16 * 1024)
-                while (true) {
-                    val n = input.read(buf)
-                    if (n <= 0) break
-                    md.update(buf, 0, n)
-                }
-            }
-            val hash = md.digest().joinToString("") { "%02x".format(it) }
-            val prefs = ctx.getSharedPreferences("tiktok_mp3_saved_hashes", Context.MODE_PRIVATE)
-            if (prefs.contains(hash)) {
-                BotState.log("[#$jobId] Копия уже сохранена ранее (пропуск дубля)")
-                return prefs.getString("${hash}_uri", "") ?: ""
-            }
-            val file = dir.createFile("audio/mpeg", fileName) ?: return ""
-            ctx.contentResolver.openOutputStream(file.uri)?.use { output ->
-                FileInputStream(audioFile).use { input -> input.copyTo(output) }
-            }
-            val uriStr = file.uri.toString()
-            prefs.edit().putString(hash, fileName).putString("${hash}_uri", uriStr).apply()
-            BotState.log("[#$jobId] Сохранено в папку: $fileName")
-            return uriStr
-        }.onFailure {
-            BotState.log("[#$jobId] Ошибка сохранения копии: ${it.message}")
-        }
-        return ""
-    }
+    private fun saveFileCopyToFolder(treeUriStr: String, fileName: String, audioFile: File, jobId: String): String =
+        FileSaver.saveFileCopyToFolder(ctx, treeUriStr, fileName, audioFile, jobId)
 
     private fun tgSendAudioFile(
         token: String,
@@ -390,63 +361,11 @@ class BotEngine(private val ctx: Context) {
         }
     }
 
-    private fun downloadToTempFile(url: String, jobId: String, maxBytes: Long = 49L * 1024L * 1024L): java.io.File {
-        val dir = java.io.File(ctx.cacheDir, "tmp").apply { mkdirs() }
-        val tmp = java.io.File(dir, "job_${jobId}.mp3")
-        val req = Request.Builder()
-            .url(url)
-            .header("User-Agent", "Mozilla/5.0")
-            .get()
-            .build()
-        client.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) {
-                throw RuntimeException("HTTP ${resp.code} при скачивании файла")
-            }
-            val body = resp.body ?: throw RuntimeException("Пустой ответ сервера")
-            var total = 0L
-            body.byteStream().use { input ->
-                java.io.FileOutputStream(tmp).use { output ->
-                    val buf = ByteArray(16 * 1024)
-                    while (true) {
-                        val n = input.read(buf)
-                        if (n <= 0) break
-                        total += n
-                        if (total > maxBytes) {
-                            tmp.delete()
-                            throw RuntimeException("too big: $total bytes")
-                        }
-                        output.write(buf, 0, n)
-                    }
-                }
-            }
-            if (total == 0L) {
-                tmp.delete()
-                throw RuntimeException("Пустой файл")
-            }
-        }
-        return tmp
-    }
+    private fun downloadToTempFile(url: String, jobId: String, maxBytes: Long = 49L * 1024L * 1024L): java.io.File =
+        Downloader.downloadToTempFile(client, ctx.cacheDir, url, jobId, maxBytes)
 
-    private fun downloadBytes(url: String, maxBytes: Long = 49L * 1024L * 1024L): ByteArray {
-        val req = Request.Builder()
-            .url(url)
-            .header("User-Agent", "Mozilla/5.0")
-            .get()
-            .build()
-        client.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) {
-                throw RuntimeException("HTTP ${resp.code} при скачивании файла")
-            }
-            val len = resp.body?.contentLength() ?: -1L
-            if (len > maxBytes) {
-                throw RuntimeException("too big: $len bytes")
-            }
-            val bytes = resp.body?.bytes() ?: ByteArray(0)
-            if (bytes.isEmpty()) throw RuntimeException("Пустой файл")
-            if (bytes.size > maxBytes) throw RuntimeException("too big: ${bytes.size} bytes")
-            return bytes
-        }
-    }
+    private fun downloadBytes(url: String, maxBytes: Long = 49L * 1024L * 1024L): ByteArray =
+        Downloader.downloadBytes(client, url, maxBytes)
 
     private fun isRateLimitMsg(msg: String): Boolean {
         val low = msg.lowercase(Locale.US)
@@ -939,15 +858,8 @@ class BotEngine(private val ctx: Context) {
         }
     }
 
-    private fun safeFileName(artist: String, title: String): String {
-        val clean = "$artist - $title"
-            .replace(Regex("[<>:\"/\\\\|?*\\r\\n]"), "_")
-            .replace(Regex("\\s+"), " ")
-            .trim()
-            .take(80)
-            .ifBlank { "tiktok_audio" }
-        return "$clean.mp3"
-    }
+    private fun safeFileName(artist: String, title: String): String =
+        FileSaver.safeFileName(artist, title)
 
     fun saveCopyToFolder(treeUriStr: String, fileName: String, audioBytes: ByteArray, jobId: String) {
         if (treeUriStr.isBlank()) return
@@ -1196,25 +1108,8 @@ class BotEngine(private val ctx: Context) {
     }
 
     /** v1.2: stream only the first [maxBytes] of a remote audio file (for scan-time recognition). */
-    private fun downloadPrefixBytes(url: String, maxBytes: Int): ByteArray? {
-        val req = Request.Builder().url(url).header("User-Agent", "Mozilla/5.0").get().build()
-        client.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) return null
-            val body = resp.body ?: return null
-            val out = java.io.ByteArrayOutputStream()
-            body.byteStream().use { input ->
-                val buf = ByteArray(64 * 1024)
-                var total = 0
-                while (total < maxBytes) {
-                    val n = input.read(buf, 0, minOf(buf.size, maxBytes - total))
-                    if (n <= 0) break
-                    out.write(buf, 0, n)
-                    total += n
-                }
-            }
-            return out.toByteArray()
-        }
-    }
+    private fun downloadPrefixBytes(url: String, maxBytes: Int): ByteArray? =
+        Downloader.downloadPrefixBytes(client, url, maxBytes)
 
     fun processQueueItem(cfg: BotConfig, item: QueueItem, sendToTelegram: Boolean = true, statusMsgId: Long = 0L): Boolean {
         val jobId = item.jobId
