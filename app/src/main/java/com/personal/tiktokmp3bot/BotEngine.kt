@@ -14,6 +14,7 @@ import com.personal.tiktokmp3bot.core.common.ScanException
 import com.personal.tiktokmp3bot.telegram.api.TelegramApi
 import com.personal.tiktokmp3bot.telegram.action.TypingHeartbeat
 import com.personal.tiktokmp3bot.telegram.incoming.MessageCleanup
+import com.personal.tiktokmp3bot.telegram.render.MenuBuilder
 import com.personal.tiktokmp3bot.media.Downloader
 import com.personal.tiktokmp3bot.media.FileSaver
 import com.personal.tiktokmp3bot.ingest.resolver.TikTokCookieJar
@@ -191,34 +192,13 @@ class BotEngine(private val ctx: Context) {
     }
 
     // v1.5.0: меню в Telegram вместо команд
-    private fun buildMenuText(): String =
-        "🎵 TikTok MP3 Bot\n\n" +
-            "Пришли ссылку на TikTok — сложу её в очередь с превью.\n" +
-            "Выбери действие кнопкой ниже 👇"
+    private fun buildMenuText(): String = MenuBuilder.buildMenuText()
 
-    private fun buildMenuKeyboard(): JSONObject {
-        val row1 = JSONArray()
-            .put(JSONObject().put("text", "📊 Статус").put("callback_data", "m:status"))
-            .put(JSONObject().put("text", "📥 Очередь").put("callback_data", "m:queue"))
-        val row2 = JSONArray()
-            .put(JSONObject().put("text", "❓ Помощь").put("callback_data", "m:help"))
-            .put(JSONObject().put("text", "⚠️ Ошибки").put("callback_data", "m:errors"))
-        return JSONObject().put("inline_keyboard", JSONArray().put(row1).put(row2))
-    }
+    private fun buildMenuKeyboard(): JSONObject = MenuBuilder.buildMenuKeyboard()
 
-    private fun buildBackMenuKeyboard(): JSONObject {
-        val row = JSONArray()
-            .put(JSONObject().put("text", "⬅️ Меню").put("callback_data", "m:menu"))
-        return JSONObject().put("inline_keyboard", JSONArray().put(row))
-    }
+    private fun buildBackMenuKeyboard(): JSONObject = MenuBuilder.buildBackMenuKeyboard()
 
-    private fun buildStatusKeyboard(): JSONObject {
-        val row1 = JSONArray()
-            .put(JSONObject().put("text", "🔄 Обновить").put("callback_data", "m:status"))
-        val row2 = JSONArray()
-            .put(JSONObject().put("text", "⬅️ Меню").put("callback_data", "m:menu"))
-        return JSONObject().put("inline_keyboard", JSONArray().put(row1).put(row2))
-    }
+    private fun buildStatusKeyboard(): JSONObject = MenuBuilder.buildStatusKeyboard()
 
     private fun buildStatusText(chatId: String): String {
         val pending = QueueStore.pendingForChat(chatId).size
@@ -238,13 +218,7 @@ class BotEngine(private val ctx: Context) {
         }
     }
 
-    private fun buildHelpText(): String =
-        "❓ Что умею\n" +
-            "• Пришли ссылку TikTok — сложу в очередь с превью\n" +
-            "• Кнопки под очередью: скачать все / только последний / очистить\n" +
-            "• Автопилот — сразу скачивать MP3 без кнопок\n" +
-            "• После ссылки показываю статус: читаю ролик → ищу трек → отправляю MP3\n\n" +
-            "Кнопка «📊 Статус» покажет, что бот работает."
+    private fun buildHelpText(): String = MenuBuilder.buildHelpText()
 
     private fun buildErrorsText(chatId: String): String {
         val errors = QueueStore.pendingForChat(chatId).filter { it.status == QueueStatus.ERROR }
@@ -256,12 +230,7 @@ class BotEngine(private val ctx: Context) {
         return sb.toString().trim()
     }
 
-    private fun buildErrorsKeyboard(): JSONObject {
-        val row = JSONArray()
-            .put(JSONObject().put("text", "⬅️ Очередь").put("callback_data", "m:queue"))
-            .put(JSONObject().put("text", "⬅️ Меню").put("callback_data", "m:menu"))
-        return JSONObject().put("inline_keyboard", JSONArray().put(row))
-    }
+    private fun buildErrorsKeyboard(): JSONObject = MenuBuilder.buildErrorsKeyboard()
 
     /** v1.5.0: показать экран меню в том же сообщении; если не вышло — прислать новое. */
     private fun showMenuScreen(
