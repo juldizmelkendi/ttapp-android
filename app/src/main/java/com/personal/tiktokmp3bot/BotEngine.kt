@@ -1470,30 +1470,40 @@ class BotEngine(private val ctx: Context) {
                         BotState.log("[#$jobId] Распознано (${rec.source}): $artist — $title")
 
                         officialSec = fetchOfficialDurationSec(artist, title)
-                        if (fresh.durationSec > 0 && officialSec > 0 && officialSec - fresh.durationSec >= 18) {
+                        val tikTokHasFull = officialSec > 0 && fresh.durationSec > 0 && fresh.durationSec >= officialSec - 6
+                        if (tikTokHasFull) {
+                            BotState.log("[#$jobId] TikTok содержит полный оригинал (${fmtDur(fresh.durationSec)} ≥ ${fmtDur(officialSec)}) — используем его")
+                        } else if (fresh.durationSec > 0 && officialSec > 0 && officialSec - fresh.durationSec >= 18) {
                             fragmentNote = "⏱ Фрагмент TikTok (${fmtDur(fresh.durationSec)} из ${fmtDur(officialSec)})"
                             BotState.log("[#$jobId] $fragmentNote")
                         }
 
+                        if (!tikTokHasFull) {
+                            setStatus("💿 Ищу полную версию (#$jobId)…")
+                            val stage = fullTrackStage(cfg, item, artist, title, officialSec, jobId, fileName)
+                            fullTrackNote = stage.note
+                            fullTrackFile = stage.fullFile
+                            fullTrackSource = stage.source
+                        }
+                    }
+                }
+
+                if (cfg.recognizeTracks && fresh.recognized) {
+                    officialSec = fresh.officialDurationSec
+                    val tikTokHasFull = officialSec > 0 && fresh.durationSec > 0 && fresh.durationSec >= officialSec - 6
+                    if (tikTokHasFull) {
+                        BotState.log("[#$jobId] TikTok содержит полный оригинал (${fmtDur(fresh.durationSec)} ≥ ${fmtDur(officialSec)}) — используем его")
+                    } else if (fresh.durationSec > 0 && officialSec > 0 && officialSec - fresh.durationSec >= 18) {
+                        fragmentNote = "⏱ Фрагмент TikTok (${fmtDur(fresh.durationSec)} из ${fmtDur(officialSec)})"
+                    }
+                    markup = buildButtons(TrackRecognition(source = "scan", title = title, artist = artist, album = album, coverUrl = coverUrl))
+                    if (!tikTokHasFull) {
                         setStatus("💿 Ищу полную версию (#$jobId)…")
                         val stage = fullTrackStage(cfg, item, artist, title, officialSec, jobId, fileName)
                         fullTrackNote = stage.note
                         fullTrackFile = stage.fullFile
                         fullTrackSource = stage.source
                     }
-                }
-
-                if (cfg.recognizeTracks && fresh.recognized) {
-                    officialSec = fresh.officialDurationSec
-                    if (fresh.durationSec > 0 && officialSec > 0 && officialSec - fresh.durationSec >= 18) {
-                        fragmentNote = "⏱ Фрагмент TikTok (${fmtDur(fresh.durationSec)} из ${fmtDur(officialSec)})"
-                    }
-                    markup = buildButtons(TrackRecognition(source = "scan", title = title, artist = artist, album = album, coverUrl = coverUrl))
-                    setStatus("💿 Ищу полную версию (#$jobId)…")
-                    val stage = fullTrackStage(cfg, item, artist, title, officialSec, jobId, fileName)
-                    fullTrackNote = stage.note
-                    fullTrackFile = stage.fullFile
-                    fullTrackSource = stage.source
                 }
 
                 // v1.6.0: если полная версия найдена — отправляем в Telegram её, а не фрагмент TikTok
