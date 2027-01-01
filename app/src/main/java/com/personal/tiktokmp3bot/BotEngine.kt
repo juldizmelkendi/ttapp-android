@@ -413,6 +413,22 @@ class BotEngine(private val ctx: Context) {
         return keywords.any { combined.contains(it) }
     }
 
+    private fun titlesMatch(a: String, b: String): Boolean {
+        val na = normTitle(a)
+        val nb = normTitle(b)
+        if (na.isBlank() || nb.isBlank()) return true
+        if (na == nb) return true
+        if (na.contains(nb) || nb.contains(na)) return true
+        val ta = na.split(" ").filter { it.length > 2 }.toSet()
+        val tb = nb.split(" ").filter { it.length > 2 }.toSet()
+        if (ta.isEmpty() || tb.isEmpty()) return true
+        val inter = ta.intersect(tb).size
+        return inter >= maxOf(1, minOf(ta.size, tb.size) / 2)
+    }
+
+    private fun normTitle(s: String): String =
+        s.lowercase(Locale.US).replace(Regex("[^a-zа-яёіїєґ0-9]+"), " ").trim()
+
     private fun fetchOfficialDurationSec(artist: String, title: String): Int {
         val query = "$artist $title".trim()
         if (query.isBlank() || title.equals("TikTok Audio", ignoreCase = true)) return 0
@@ -1143,11 +1159,20 @@ class BotEngine(private val ctx: Context) {
         val videoUrl = playableVideo ?: ""
         val coverUrl = musicInfo?.optString("cover")?.ifBlank { null }
             ?: data.optString("cover", "")
-        val title = musicInfo?.optString("title")?.ifBlank { null }
-            ?: data.optString("title", "TikTok Audio")
-        val artist = musicInfo?.optString("author")?.ifBlank { null }
-            ?: data.optJSONObject("author")?.optString("nickname")?.ifBlank { null }
-            ?: "TikTok"
+        val musicTitle = musicInfo?.optString("title")?.trim().orEmpty()
+        val musicAuthor = musicInfo?.optString("author")?.trim().orEmpty()
+        val musicOriginal = musicInfo?.optBoolean("original", false) == true
+            || musicTitle.lowercase(Locale.US).contains("original sound")
+        // Для оригинальных звуков используем описание ролика, а не «original sound»
+        val title = if (musicTitle.isNotBlank() && !musicTitle.lowercase(Locale.US).contains("original sound"))
+            musicTitle
+        else
+            data.optString("title", "TikTok Audio").ifBlank { "TikTok Audio" }
+        val artist = if (musicAuthor.isNotBlank())
+            musicAuthor
+        else
+            data.optJSONObject("author")?.optString("nickname")?.ifBlank { null }
+                ?: "TikTok"
         val duration = data.optInt("duration", musicInfo?.optInt("duration", 0) ?: 0)
 
         val norm = url.substringBefore('?').trimEnd('/').lowercase()
@@ -1163,13 +1188,16 @@ class BotEngine(private val ctx: Context) {
         var recCover = coverUrl
         var recognized = false
         var officialSec = 0
-        if (cfg.recognizeTracks && audioUrl.isNotBlank() && ShazamNative.isAvailable()) {
+        if (cfg.recognizeTracks && !musicOriginal && audioUrl.isNotBlank() && ShazamNative.isAvailable()) {
             BotState.setActivity("Определяю трек (#$jobId)...")
             onProgress?.invoke("🎧 Определяю трек (#$jobId)…")
             val prefix = runCatching { downloadPrefixBytes(audioUrl, 1_800_000) }.getOrNull()
             if (prefix != null && prefix.isNotEmpty()) {
                 val rec = runCatching { recognizeWithShazamNative(prefix, jobId) }.getOrNull()
-                if (rec != null && rec.title.isNotBlank() && !isLikelyGenericMatch(rec.artist, rec.title)) {
+                // Сверяем с метаданными TikTok, чтобы не подменять трек неверным результатом
+                val matchesTiktok = rec != null && rec.title.isNotBlank() &&
+                    (musicTitle.isBlank() || musicTitle.lowercase(Locale.US).contains("original sound") || titlesMatch(rec.title, musicTitle))
+                if (rec != null && rec.title.isNotBlank() && !isLikelyGenericMatch(rec.artist, rec.title) && matchesTiktok) {
                     recTitle = rec.title
                     recArtist = rec.artist.ifBlank { recArtist }
                     recAlbum = rec.album
@@ -1177,8 +1205,17 @@ class BotEngine(private val ctx: Context) {
                     recognized = true
                     officialSec = runCatching { fetchOfficialDurationSec(recArtist, recTitle) }.getOrDefault(0)
                     BotState.log("[#$jobId] Распознано при сканировании: $recArtist — $recTitle")
+                } else if (rec != null && rec.title.isNotBlank()) {
+                    BotState.log("[#$jobId] Shazam не совпал с TikTok (${rec.artist} — ${rec.title}), использую метаданные TikTok")
                 }
             }
+        }
+
+        if (musicOriginal) {
+            // Оригинальный звук TikTok: считаем, что полный оригинал уже есть в TikTok
+            officialSec = duration
+            recognized = true
+            BotState.log("[#$jobId] TikTok: оригинальный звук (длит. ${fmtDur(duration)}) — поиск полной версии не нужен")
         }
 
         val item = QueueItem(
@@ -1199,6 +1236,7 @@ class BotEngine(private val ctx: Context) {
             status = QueueStatus.QUEUED,
             recognized = recognized,
             officialDurationSec = officialSec,
+            musicOriginal = musicOriginal,
         )
         QueueStore.add(ctx, item)
         BotState.log("[#$jobId] Добавлено в очередь: ${item.artist} — ${item.title}")
@@ -1394,6 +1432,7 @@ class BotEngine(private val ctx: Context) {
             val tmpAudioFile = downloadToTempFile(fresh.audioUrl, jobId)
             var fullTrackFile: File? = null
             var fullTrackSource = ""
+            var fullStageCalled = false
             try {
                 var fileName = safeFileName(artist, title)
 
@@ -1402,7 +1441,7 @@ class BotEngine(private val ctx: Context) {
                 var fullTrackNote = ""
                 var officialSec = 0
 
-                if (cfg.recognizeTracks && !fresh.recognized) {
+                if (cfg.recognizeTracks && !fresh.recognized && !fresh.musicOriginal) {
                     BotState.setActivity("Определяю трек (#$jobId)...")
                     setStatus("🎧 Определяю трек (#$jobId)…")
                     // Multi-window sampling: start at 30% (hook/chorus), fallback to 0% (beginning)
@@ -1459,8 +1498,11 @@ class BotEngine(private val ctx: Context) {
                         }
                     }
 
-                    if (rec != null && rec.title.isNotBlank()) {
-                        title = rec.title
+                    val recMatchesTiktok = rec != null && rec.title.isNotBlank() &&
+                        (fresh.title.isBlank() || fresh.title.lowercase(Locale.US).contains("original sound") || titlesMatch(rec.title, fresh.title))
+                    val useRec = rec != null && rec.title.isNotBlank() && recMatchesTiktok
+                    if (useRec) {
+                        title = rec!!.title
                         artist = rec.artist.ifBlank { artist }
                         album = rec.album
                         if (rec.coverUrl.isNotBlank()) coverUrl = rec.coverUrl
@@ -1484,6 +1526,7 @@ class BotEngine(private val ctx: Context) {
                             fullTrackNote = stage.note
                             fullTrackFile = stage.fullFile
                             fullTrackSource = stage.source
+                            fullStageCalled = true
                         }
                     }
                 }
@@ -1503,6 +1546,28 @@ class BotEngine(private val ctx: Context) {
                         fullTrackNote = stage.note
                         fullTrackFile = stage.fullFile
                         fullTrackSource = stage.source
+                        fullStageCalled = true
+                    }
+                }
+
+                // Fallback: если трек не распознан, но есть метаданные TikTok — пробуем найти полную версию по ним
+                if (!fullStageCalled && !fresh.musicOriginal && cfg.findFullTrack && !fresh.recognized &&
+                    artist.isNotBlank() && title.isNotBlank() && !title.equals("TikTok Audio", ignoreCase = true)) {
+                    if (officialSec <= 0) officialSec = fetchOfficialDurationSec(artist, title)
+                    val tikTokHasFull = officialSec > 0 && fresh.durationSec > 0 && fresh.durationSec >= officialSec - 6
+                    if (tikTokHasFull) {
+                        BotState.log("[#$jobId] TikTok содержит полный оригинал (${fmtDur(fresh.durationSec)} ≥ ${fmtDur(officialSec)}) — используем его")
+                    } else {
+                        if (fresh.durationSec > 0 && officialSec > 0 && officialSec - fresh.durationSec >= 18) {
+                            fragmentNote = "⏱ Фрагмент TikTok (${fmtDur(fresh.durationSec)} из ${fmtDur(officialSec)})"
+                            BotState.log("[#$jobId] $fragmentNote")
+                        }
+                        setStatus("💿 Ищу полную версию (#$jobId)…")
+                        val stage = fullTrackStage(cfg, item, artist, title, officialSec, jobId, fileName)
+                        fullTrackNote = stage.note
+                        fullTrackFile = stage.fullFile
+                        fullTrackSource = stage.source
+                        fullStageCalled = true
                     }
                 }
 
