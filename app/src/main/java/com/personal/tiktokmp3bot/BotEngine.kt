@@ -12,6 +12,8 @@ import com.personal.tiktokmp3bot.core.common.ErrorCatalog
 import com.personal.tiktokmp3bot.core.common.Format
 import com.personal.tiktokmp3bot.core.common.ScanException
 import com.personal.tiktokmp3bot.telegram.api.TelegramApi
+import com.personal.tiktokmp3bot.telegram.action.TypingHeartbeat
+import com.personal.tiktokmp3bot.telegram.incoming.MessageCleanup
 import com.personal.tiktokmp3bot.ingest.resolver.TikTokCookieJar
 import com.personal.tiktokmp3bot.ingest.probe.VideoUrlProbe
 import com.personal.tiktokmp3bot.ingest.sources.TikwmSource
@@ -1723,6 +1725,8 @@ class BotEngine(private val ctx: Context) {
             if (cfg.replyStatus && statusMsgId > 0L) tgEditStatus(cfg, chatId, statusMsgId, text)
         }
 
+        // v1.9.2: UX-канон §19 — heartbeat «печатает…» на всю обработку (F7)
+        TypingHeartbeat.start(cfg, chatId).use {
         var addedCount = 0
         try {
             for ((idx, url) in urls.withIndex()) {
@@ -1765,9 +1769,12 @@ class BotEngine(private val ctx: Context) {
             }
         } finally {
             if (statusMsgId > 0L) tgDeleteMessage(cfg, chatId, statusMsgId)
+            // v1.9.2: UX-канон §19.4 — зачистка сообщения юзера, когда все ссылки приняты (F6)
+            MessageCleanup.cleanupIfAllAccepted(cfg, chatId, msgId, addedCount, urls.size)
             if (BotState.running.value) {
                 BotState.setActivity("Онлайн • жду ссылки TikTok")
             }
+        }
         }
     }
 }
