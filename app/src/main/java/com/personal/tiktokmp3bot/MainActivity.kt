@@ -867,16 +867,14 @@ class MainActivity : AppCompatActivity() {
                     val firstVideo = fresh.videoUrl.takeIf { it.isNotBlank() }
                         ?.let { downloadPreviewFile(previewClient, it, item.jobId, true) }
                     if (firstVideo != null) return@runCatching (firstVideo to true)
+                    // v1.4.3: одно обновление ссылок (если ещё не делали) + один повтор видео без запрета
+                    // «та же ссылка» — повторный запрос может вернуть рабочий URL после кулдауна tikwm
                     if (!refreshed) {
-                        // v1.4.2: в очереди могла остаться битая ссылка (web playAddr = 403) или старая подпись CDN
-                        val again = runCatching { engine.refreshStreamUrls(fresh) }.getOrDefault(fresh)
-                        fresh = again
-                        val newVideoUrl = again.videoUrl
-                        if (newVideoUrl.isNotBlank() && newVideoUrl != item.videoUrl) {
-                            val f = downloadPreviewFile(previewClient, newVideoUrl, item.jobId, true)
-                            if (f != null) return@runCatching (f to true)
-                        }
+                        fresh = runCatching { engine.refreshStreamUrls(fresh) }.getOrDefault(fresh)
                     }
+                    val retryVideo = fresh.videoUrl.takeIf { it.isNotBlank() }
+                        ?.let { downloadPreviewFile(previewClient, it, item.jobId, true) }
+                    if (retryVideo != null) return@runCatching (retryVideo to true)
                     val audio = fresh.audioUrl.takeIf { it.isNotBlank() }
                         ?.let { downloadPreviewFile(previewClient, it, item.jobId, false) }
                     if (audio != null) return@runCatching (audio to false)
@@ -931,11 +929,14 @@ class MainActivity : AppCompatActivity() {
             }?.forEach { it.delete() }
         }
         val limit = 90L * 1024L * 1024L
+        // v1.4.3: Referer TikTok только для CDN TikTok; рабочим ссылкам tikwm он мешает (403)
+        val host = runCatching { Uri.parse(url).host?.lowercase() ?: "" }.getOrDefault("")
+        val needsTikTokReferer = host.contains("tiktok") || host.contains("tiktokcdn") || host.contains("byteoversea") || host.contains("ibyteimg")
         val req = Request.Builder()
             .url(url)
             .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
-            .header("Referer", "https://www.tiktok.com/")
             .header("Accept", "*/*")
+            .apply { if (needsTikTokReferer) header("Referer", "https://www.tiktok.com/") }
             .get()
             .build()
         return try {

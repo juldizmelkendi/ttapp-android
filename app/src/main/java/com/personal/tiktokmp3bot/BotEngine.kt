@@ -896,7 +896,10 @@ class BotEngine(private val ctx: Context) {
         val data = fetchTikTokAudio(url, jobId, cfg)
         val musicInfo = data.optJSONObject("music_info")
         val audioUrl = data.optString("music").ifBlank { musicInfo?.optString("play") ?: "" }
-        val videoUrl = data.optString("play").ifBlank { data.optString("wmplay", "") }
+        // v1.4.3: проверяем ссылку на видео ДО сохранения в очередь, иначе битый playAddr (403) застаёт превью врасплох
+        val videoUrl = listOf(data.optString("play"), data.optString("wmplay"))
+            .map { it.trim() }.filter { it.startsWith("http") }.distinct()
+            .firstOrNull { isVideoUrlPlayable(it) } ?: ""
         val coverUrl = musicInfo?.optString("cover")?.ifBlank { null }
             ?: data.optString("cover", "")
         val title = musicInfo?.optString("title")?.ifBlank { null }
@@ -967,19 +970,30 @@ class BotEngine(private val ctx: Context) {
             val req = Request.Builder()
                 .url(url)
                 .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
-                .header("Referer", "https://www.tiktok.com/")
                 .header("Range", "bytes=0-2047")
+                .apply { if (isTikTokCdnUrl(url)) header("Referer", "https://www.tiktok.com/") }
                 .get()
                 .build()
             client.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return@runCatching false
                 val ct = resp.header("Content-Type") ?: ""
-                val body = resp.body?.bytes() ?: ByteArray(0)
-                if (body.isEmpty()) return@runCatching false
-                val mp4 = body.size >= 8 && String(body, 4, 4, Charsets.ISO_8859_1) == "ftyp"
+                // читаем только первые байты: CDN может проигнорировать Range и отдать весь файл
+                val head = ByteArray(8)
+                var off = 0
+                resp.body?.byteStream()?.use { ins ->
+                    while (off < 8) { val n = ins.read(head, off, 8 - off); if (n <= 0) break; off += n }
+                }
+                if (off < 8) return@runCatching ct.startsWith("video/")
+                val mp4 = String(head, 4, 4, Charsets.ISO_8859_1) == "ftyp"
                 ct.startsWith("video/") || mp4
             }
         }.getOrDefault(false)
+    }
+
+    /** v1.4.3: Referer TikTok нужен только CDN TikTok; ссылкам tikwm он мешает и может давать 403. */
+    private fun isTikTokCdnUrl(url: String): Boolean {
+        val host = runCatching { Uri.parse(url).host?.lowercase() ?: "" }.getOrDefault("")
+        return host.contains("tiktok") || host.contains("tiktokcdn") || host.contains("byteoversea") || host.contains("ibyteimg")
     }
 
     fun refreshStreamUrls(item: QueueItem): QueueItem {
