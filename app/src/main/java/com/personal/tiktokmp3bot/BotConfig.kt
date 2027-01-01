@@ -17,6 +17,9 @@ data class BotConfig(
     val auddToken: String = DEFAULT_AUDD_TOKEN,
     val replyStatus: Boolean = true,
     val updateRepo: String = "",
+    // v1.3: optional self-hosted cobalt instance (YouTube -> MP3 for full tracks)
+    val cobaltApiUrl: String = "",
+    val cobaltApiKey: String = "",
 ) {
     fun isAllowed(chatId: String, userId: String, username: String): Boolean {
         if (accessMode == AccessMode.ALL) return true
@@ -60,6 +63,8 @@ data class BotConfig(
                 auddToken = sec.getString("auddToken", "")?.ifBlank { DEFAULT_AUDD_TOKEN } ?: DEFAULT_AUDD_TOKEN,
                 replyStatus = sp.getBoolean("replyStatus", true),
                 updateRepo = sp.getString("updateRepo", "") ?: "",
+                cobaltApiUrl = sp.getString("cobaltApiUrl", "") ?: "",
+                cobaltApiKey = sec.getString("cobaltApiKey", "") ?: "",
             )
         }
 
@@ -67,6 +72,7 @@ data class BotConfig(
             SecurePrefs.get(ctx).edit()
                 .putString("botToken", cfg.botToken.trim())
                 .putString("auddToken", cfg.auddToken.trim().ifBlank { DEFAULT_AUDD_TOKEN })
+                .putString("cobaltApiKey", cfg.cobaltApiKey.trim())
                 .apply()
             ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
                 .putString("saveTreeUri", cfg.saveTreeUri)
@@ -79,6 +85,7 @@ data class BotConfig(
                 .putBoolean("findFullTrack", cfg.findFullTrack)
                 .putBoolean("replyStatus", cfg.replyStatus)
                 .putString("updateRepo", cfg.updateRepo.trim())
+                .putString("cobaltApiUrl", cfg.cobaltApiUrl.trim())
                 .apply()
         }
     }

@@ -13,6 +13,8 @@ import java.io.FileOutputStream
 import java.net.URLEncoder
 import java.security.MessageDigest
 import java.util.Locale
+import java.util.concurrent.Callable
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 
@@ -22,25 +24,41 @@ data class FullTrackResult(
     val source: String,
     val durationSec: Int,
     val bitrate: Int,
+    val attempts: String = "",
+)
+
+data class FullTrackOutcome(
+    val result: FullTrackResult?,
+    val attempts: String,
 )
 
 /**
- * v1.1 Full-track pipeline: after recognition, find the COMPLETE song on MP3 sources
- * (Zaycev JSON API verified end-to-end; Musify/Hitmo best-effort HTML with graceful fallback).
- * Candidates are verified against the recognized artist/title and the official iTunes duration.
+ * v1.3 Full-track pipeline: parallel search across sources, per-source status,
+ * verification by artist/title, remix filter and official iTunes duration.
+ * Sources: zaycev, musify, hitmo, soundcloud, archive, cobalt (YouTube via cobalt).
  */
 object FullTrackFinder {
     private const val UA =
         "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+    private const val BROWSER_UA =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     private const val MAX_BYTES = 60L * 1024L * 1024L
     private const val MIN_BYTES = 100_000L
     private const val DURATION_TOLERANCE_SEC = 6
+    private const val SEARCH_TIMEOUT_SEC = 25L
+    private const val DOWNLOAD_TIMEOUT_SEC = 45L
+    private val SOURCE_ORDER = listOf("zaycev", "soundcloud", "archive", "musify", "hitmo", "cobalt")
 
     private val jsonType = "application/json; charset=utf-8".toMediaType()
     private val http = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)
         .build()
+
+    @Volatile
+    private var scClientIdCache = ""
+
+    class HttpError(val code: Int, message: String) : RuntimeException(message)
 
     private data class Candidate(
         val id: String,
@@ -49,12 +67,15 @@ object FullTrackFinder {
         val durationSec: Int,
         val bitrate: Int,
         val downloadEnabled: Boolean,
+        val url: String = "",
+        val extra: String = "",
+        val yt: Boolean = false,
     )
 
-    private class Provider(
-        val name: String,
-        val search: (String, String) -> List<Candidate>,
-        val download: (Candidate) -> Pair<File, String>?,
+    private data class SearchOutcome(
+        val source: String,
+        val status: String,
+        val candidates: List<Candidate>,
     )
 
     fun findAndDownload(
@@ -63,33 +84,133 @@ object FullTrackFinder {
         title: String,
         officialDurationSec: Int,
         jobId: String,
-    ): FullTrackResult? {
-        if (title.isBlank()) return null
-        val providers = listOf(
-            Provider("zaycev", ::searchZaycev) { c -> downloadZaycev(ctx, c, jobId) },
-            Provider("musify", ::searchMusify) { c -> downloadGeneric(ctx, "musify", c, jobId) },
-            Provider("hitmo", ::searchHitmo) { c -> downloadGeneric(ctx, "hitmo", c, jobId) },
-        )
-        for (p in providers) {
-            val candidates = runCatching { p.search(artist, title) }
-                .onFailure { BotState.log("[#$jobId] Full: ${p.name} недоступен: ${it.message?.take(60)}") }
-                .getOrDefault(emptyList())
-            val good = candidates
-                .filter { it.downloadEnabled && matches(it, artist, title, officialDurationSec) }
-                .sortedWith(compareByDescending<Candidate> { it.bitrate }.thenByDescending { it.durationSec })
-            for (c in good.take(2)) {
-                val dl = runCatching { p.download(c) }
-                    .onFailure { BotState.log("[#$jobId] Full: ${p.name} скачивание не удалось: ${it.message?.take(60)}") }
-                    .getOrNull() ?: continue
-                BotState.log("[#$jobId] Full: найден ${c.artist} — ${c.title} (${p.name}, ${c.bitrate}kbps)")
-                return FullTrackResult(dl.first, dl.second, p.name, c.durationSec, c.bitrate)
+        cobaltApiUrl: String = "",
+        cobaltApiKey: String = "",
+    ): FullTrackOutcome {
+        if (title.isBlank()) return FullTrackOutcome(null, "")
+        val cobaltReady = cobaltApiUrl.isNotBlank()
+
+        // Phase 1: search all sources in parallel
+        val pool = Executors.newFixedThreadPool(SOURCE_ORDER.size)
+        val futures = SOURCE_ORDER.map { src ->
+            src to pool.submit(Callable {
+                if (src == "cobalt" && !cobaltReady) {
+                    return@Callable SearchOutcome(src, "skip", emptyList())
+                }
+                try {
+                    val all = searchProvider(src, artist, title, officialDurationSec, cobaltApiUrl, cobaltApiKey)
+                    val good = all
+                        .filter { it.downloadEnabled && matches(it, artist, title, officialDurationSec) }
+                        .sortedWith(compareByDescending<Candidate> { it.bitrate }.thenByDescending { it.durationSec })
+                    SearchOutcome(src, if (good.isEmpty()) "absent" else "found", good)
+                } catch (e: Throwable) {
+                    val st = statusOf(e)
+                    BotState.log("[#$jobId] Full: $src — $st (${e.message?.take(80)})")
+                    SearchOutcome(src, st, emptyList())
+                }
+            })
+        }
+        val outcomes = futures.map { (src, f) ->
+            try {
+                f.get(SEARCH_TIMEOUT_SEC, TimeUnit.SECONDS)
+            } catch (e: Throwable) {
+                f.cancel(true)
+                SearchOutcome(src, "timeout", emptyList())
             }
         }
-        return null
+        pool.shutdownNow()
+
+        // Phase 2: download from sources that found candidates, by priority order
+        val statusBySource = LinkedHashMap<String, String>()
+        outcomes.forEach { statusBySource[it.source] = it.status }
+
+        var chosen: FullTrackResult? = null
+        for (src in SOURCE_ORDER) {
+            val outcome = outcomes.firstOrNull { it.source == src } ?: continue
+            if (outcome.status != "found") continue
+            var done = false
+            for (c in outcome.candidates.take(2)) {
+                val dl = try {
+                    downloadProvider(src, ctx, c, jobId, cobaltApiUrl, cobaltApiKey)
+                } catch (e: Throwable) {
+                    statusBySource[src] = statusOf(e)
+                    BotState.log("[#$jobId] Full: $src скачивание не удалось: ${e.message?.take(80)}")
+                    null
+                }
+                if (dl != null) {
+                    statusBySource[src] = "ok"
+                    chosen = FullTrackResult(dl.first, dl.second, src, c.durationSec, c.bitrate)
+                    BotState.log("[#$jobId] Full: найден ${c.artist} — ${c.title} ($src, ${c.bitrate}kbps)")
+                    done = true
+                    break
+                }
+            }
+            if (done) break
+        }
+
+        val attempts = SOURCE_ORDER.joinToString(";") { "$it:${statusBySource[it] ?: "skip"}" }
+        BotState.log("[#$jobId] Full источники: $attempts")
+        return FullTrackOutcome(chosen, attempts)
+    }
+
+    private fun statusOf(e: Throwable): String = when {
+        e is HttpError && (e.code == 401 || e.code == 403 || e.code == 429) -> "blocked"
+        e is HttpError -> "error"
+        else -> "error"
+    }
+
+    private fun searchProvider(
+        source: String,
+        artist: String,
+        title: String,
+        officialSec: Int,
+        cobaltApiUrl: String,
+        cobaltApiKey: String,
+    ): List<Candidate> = when (source) {
+        "zaycev" -> searchZaycev(artist, title)
+        "musify" -> searchMusify(artist, title)
+        "hitmo" -> searchHitmo(artist, title)
+        "soundcloud" -> searchSoundcloud(artist, title)
+        "archive" -> searchArchive(artist, title)
+        "cobalt" -> searchYouTube(artist, title)
+        else -> emptyList()
+    }
+
+    private fun downloadProvider(
+        source: String,
+        ctx: Context,
+        c: Candidate,
+        jobId: String,
+        cobaltApiUrl: String,
+        cobaltApiKey: String,
+    ): Pair<File, String>? = when (source) {
+        "zaycev" -> downloadZaycev(ctx, c, jobId)
+        "musify" -> downloadGeneric(ctx, "musify", c, jobId)
+        "hitmo" -> downloadGeneric(ctx, "hitmo", c, jobId)
+        "soundcloud" -> downloadSoundcloud(ctx, c, jobId)
+        "archive" -> downloadToTemp(ctx, c.url, jobId, "archive")
+        "cobalt" -> downloadCobalt(ctx, c, jobId, cobaltApiUrl, cobaltApiKey)
+        else -> null
+    }
+
+    // ── Shared helpers ───────────────────────────────────────────────────────
+
+    private fun encode(s: String): String = URLEncoder.encode(s, "UTF-8").replace("+", "%20")
+
+    private fun getText(url: String, ua: String = UA, extraHeaders: Map<String, String> = emptyMap()): String {
+        val rb = Request.Builder()
+            .url(url)
+            .header("User-Agent", ua)
+            .header("Accept-Language", "ru-RU,ru;q=0.9,en;q=0.8")
+        extraHeaders.forEach { (k, v) -> rb.header(k, v) }
+        http.newCall(rb.get().build()).execute().use { resp ->
+            if (!resp.isSuccessful) throw HttpError(resp.code, "HTTP ${resp.code}")
+            return resp.body?.string() ?: ""
+        }
     }
 
     private fun norm(s: String): String =
-        s.lowercase(Locale.US).replace(Regex("[^a-zа-яё0-9]+"), " ").trim()
+        s.lowercase(Locale.US).replace(Regex("[^a-zа-яёіїєґ0-9]+"), " ").trim()
 
     private fun parseDur(s: String): Int {
         val parts = s.trim().split(":").map { it.toIntOrNull() ?: 0 }
@@ -117,9 +238,12 @@ object FullTrackFinder {
         if (ct.isEmpty() || qt.isEmpty()) return false
         val titleOk = ct == qt || ct.contains(qt) || qt.contains(ct)
         if (!titleOk) return false
-        val artistOk = qa.isEmpty() || ca.isEmpty() || ca.contains(qa) || qa.contains(ca) ||
-            qa.split(" ").filter { it.length > 2 }.any { ca.contains(it) }
-        if (!artistOk) return false
+        if (!c.yt) {
+            val artistOk = qa.isEmpty() || ca.isEmpty() || ca.contains(qa) || qa.contains(ca) ||
+                qa.split(" ").filter { it.length > 2 }.any { ca.contains(it) } ||
+                qt.split(" ").filter { it.length > 2 }.any { ca.contains(it) }
+            if (!artistOk) return false
+        }
         if (remixish(c.title) && !remixish(title)) return false
         if (officialSec > 0 && c.durationSec > 0 && abs(c.durationSec - officialSec) > DURATION_TOLERANCE_SEC) return false
         return true
@@ -134,33 +258,26 @@ object FullTrackFinder {
         val out = mutableListOf<Candidate>()
         for (q in listOf("$artist $title".trim(), title)) {
             if (q.isBlank()) continue
-            val enc = URLEncoder.encode(q, "UTF-8")
-            val req = Request.Builder()
-                .url("https://zaycev.net/api/external/pages/search/tracks?q=$enc&page=1&limit=12")
-                .header("User-Agent", UA)
-                .header("Accept", "application/json")
-                .header("Referer", "https://zaycev.net/")
-                .get()
-                .build()
-            http.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return@use
-                val root = JSONObject(resp.body?.string() ?: "{}")
-                val ids = root.optJSONArray("trackIds") ?: return@use
-                val info = root.optJSONObject("tracksInfo") ?: return@use
-                for (i in 0 until ids.length()) {
-                    val id = ids.optLong(i).toString()
-                    val t = info.optJSONObject(id) ?: continue
-                    out.add(
-                        Candidate(
-                            id = id,
-                            artist = t.optString("artistName"),
-                            title = t.optString("track"),
-                            durationSec = parseDur(t.optString("duration")),
-                            bitrate = t.optInt("bitrate", 0),
-                            downloadEnabled = t.optBoolean("downloadEnabled", false),
-                        )
+            val raw = getText(
+                "https://zaycev.net/api/external/pages/search/tracks?q=${encode(q)}&page=1&limit=12",
+                extraHeaders = mapOf("Accept" to "application/json", "Referer" to "https://zaycev.net/"),
+            )
+            val root = JSONObject(raw)
+            val ids = root.optJSONArray("trackIds") ?: continue
+            val info = root.optJSONObject("tracksInfo") ?: continue
+            for (i in 0 until ids.length()) {
+                val id = ids.optLong(i).toString()
+                val t = info.optJSONObject(id) ?: continue
+                out.add(
+                    Candidate(
+                        id = id,
+                        artist = t.optString("artistName"),
+                        title = t.optString("track"),
+                        durationSec = parseDur(t.optString("duration")),
+                        bitrate = t.optInt("bitrate", 0),
+                        downloadEnabled = t.optBoolean("downloadEnabled", false),
                     )
-                }
+                )
             }
             if (out.isNotEmpty()) break
         }
@@ -180,7 +297,7 @@ object FullTrackFinder {
             .post(metaBody.toString().toRequestBody(jsonType))
             .build()
         val hash = http.newCall(metaReq).execute().use { resp ->
-            if (!resp.isSuccessful) return null
+            if (!resp.isSuccessful) throw HttpError(resp.code, "HTTP ${resp.code}")
             val arr = JSONObject(resp.body?.string() ?: "{}").optJSONArray("tracks") ?: return null
             var h = ""
             for (i in 0 until arr.length()) {
@@ -193,17 +310,10 @@ object FullTrackFinder {
             h
         }
         if (hash.isBlank()) return null
-        val dlReq = Request.Builder()
-            .url("https://zaycev.net/api/external/track/download/$hash")
-            .header("User-Agent", UA)
-            .header("Accept", "application/json")
-            .header("Referer", "https://zaycev.net/")
-            .get()
-            .build()
-        val cdnUrl = http.newCall(dlReq).execute().use { resp ->
-            if (!resp.isSuccessful) return null
-            (resp.body?.string() ?: "").trim()
-        }
+        val cdnUrl = getText(
+            "https://zaycev.net/api/external/track/download/$hash",
+            extraHeaders = mapOf("Accept" to "application/json", "Referer" to "https://zaycev.net/"),
+        ).trim()
         if (!cdnUrl.startsWith("http")) return null
         return downloadToTemp(ctx, cdnUrl, jobId, "zaycev")
     }
@@ -212,27 +322,20 @@ object FullTrackFinder {
 
     private fun searchMusify(artist: String, title: String): List<Candidate> =
         searchHtml(
-            "https://musify.club/search?text=" + URLEncoder.encode("$artist $title".trim(), "UTF-8"),
+            "https://musify.club/search?text=" + encode("$artist $title".trim()),
             Regex("""href="(/track/(\d+)[^"]*)"[^>]*>([^<]{2,120})</a>"""),
         )
 
     private fun searchHitmo(artist: String, title: String): List<Candidate> =
         searchHtml(
-            "https://hitmo.me/search?q=" + URLEncoder.encode("$artist $title".trim(), "UTF-8"),
+            "https://hitmo.me/search?q=" + encode("$artist $title".trim()),
             Regex("""href="(/(?:song|track)/(\d+)[^"]*)"[^>]*>([^<]{2,120})</a>"""),
         )
 
     private fun searchHtml(url: String, anchorRe: Regex): List<Candidate> {
-        val req = Request.Builder()
-            .url(url)
-            .header("User-Agent", UA)
-            .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
-            .header("Accept-Language", "ru-RU,ru;q=0.9,en;q=0.8")
-            .get()
-            .build()
-        val html = http.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) throw RuntimeException("HTTP ${resp.code}")
-            resp.body?.string() ?: ""
+        val html = getText(url, extraHeaders = mapOf("Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"))
+        if (!html.contains("<html", ignoreCase = true) && html.contains("captcha", ignoreCase = true)) {
+            throw HttpError(403, "антибот-проверка")
         }
         val out = mutableListOf<Candidate>()
         val seen = HashSet<String>()
@@ -268,16 +371,241 @@ object FullTrackFinder {
         return null
     }
 
-    private fun downloadToTemp(ctx: Context, url: String, jobId: String, source: String): Pair<File, String>? {
+    // ── SoundCloud: public client_id from web JS assets, no account needed ──
+
+    private fun soundcloudClientId(): String {
+        val cached = scClientIdCache
+        if (cached.isNotBlank()) return cached
+        val html = getText("https://soundcloud.com/")
+        val scripts = Regex("""https://a-v2\.sndcdn\.com/assets/[^"'\s]+\.js""")
+            .findAll(html).map { it.value }.distinct().take(10).toList()
+        for (s in scripts) {
+            val js = runCatching { getText(s) }.getOrNull() ?: continue
+            val m = Regex("client_id\\s*[:=]\\s*\"([A-Za-z0-9]{32})\"").find(js)
+            if (m != null) {
+                scClientIdCache = m.groupValues[1]
+                return scClientIdCache
+            }
+        }
+        throw RuntimeException("soundcloud: client_id не найден")
+    }
+
+    private fun searchSoundcloud(artist: String, title: String): List<Candidate> {
+        val cid = soundcloudClientId()
+        val q = encode("$artist $title".trim())
+        val raw = getText(
+            "https://api-v2.soundcloud.com/search/tracks?q=$q&client_id=$cid&limit=10",
+            extraHeaders = mapOf("Accept" to "application/json"),
+        )
+        val arr = JSONObject(raw).optJSONArray("collection") ?: return emptyList()
+        val out = mutableListOf<Candidate>()
+        for (i in 0 until arr.length()) {
+            val t = arr.optJSONObject(i) ?: continue
+            val permalink = t.optString("permalink_url")
+            if (permalink.isBlank()) continue
+            val transcodings = t.optJSONObject("media")?.optJSONArray("transcodings") ?: continue
+            var streamApi = ""
+            for (j in 0 until transcodings.length()) {
+                val tr = transcodings.optJSONObject(j) ?: continue
+                val fmt = tr.optJSONObject("format")
+                val proto = fmt?.optString("protocol") ?: ""
+                val mime = fmt?.optString("mime_type") ?: ""
+                if (proto == "progressive" && mime.startsWith("audio/mpeg")) {
+                    streamApi = tr.optString("url")
+                    if (streamApi.isNotBlank()) break
+                }
+            }
+            if (streamApi.isBlank()) continue
+            val user = t.optJSONObject("user")
+            out.add(
+                Candidate(
+                    id = permalink,
+                    artist = user?.optString("username") ?: "",
+                    title = t.optString("title"),
+                    durationSec = (t.optLong("duration", 0L) / 1000L).toInt(),
+                    bitrate = 0,
+                    downloadEnabled = true,
+                    url = permalink,
+                    extra = streamApi,
+                )
+            )
+        }
+        return out
+    }
+
+    private fun downloadSoundcloud(ctx: Context, c: Candidate, jobId: String): Pair<File, String>? {
+        val cid = soundcloudClientId()
+        val sep = if (c.extra.contains("?")) "&" else "?"
+        val raw = getText(
+            "${c.extra}${sep}client_id=$cid",
+            extraHeaders = mapOf("Accept" to "application/json"),
+        )
+        val streamUrl = JSONObject(raw).optString("url")
+        if (streamUrl.isBlank()) return null
+        return downloadToTemp(ctx, streamUrl, jobId, "soundcloud", mapOf("Accept" to "audio/mpeg,*/*"))
+    }
+
+    // ── Internet Archive: open API, no token ────────────────────────────────
+
+    private fun searchArchive(artist: String, title: String): List<Candidate> {
+        val q = encode("$artist $title".trim())
+        val raw = getText(
+            "https://archive.org/advancedsearch.php?q=$q&fl%5B%5D=identifier&rows=8&output=json",
+            extraHeaders = mapOf("Accept" to "application/json"),
+        )
+        val docs = JSONObject(raw).optJSONObject("response")?.optJSONArray("docs") ?: return emptyList()
+        val out = mutableListOf<Candidate>()
+        for (i in 0 until minOf(docs.length(), 5)) {
+            val id = docs.optJSONObject(i)?.optString("identifier") ?: continue
+            if (id.isBlank()) continue
+            val meta = runCatching {
+                JSONObject(getText("https://archive.org/metadata/$id", extraHeaders = mapOf("Accept" to "application/json")))
+            }.getOrNull() ?: continue
+            val md = meta.optJSONObject("metadata")
+            val creator = when (val cr = md?.opt("creator")) {
+                is JSONArray -> cr.optString(0)
+                is String -> cr
+                else -> ""
+            }
+            val files = meta.optJSONArray("files") ?: continue
+            var taken = 0
+            for (j in 0 until files.length()) {
+                if (taken >= 2) break
+                val f = files.optJSONObject(j) ?: continue
+                val name = f.optString("name")
+                if (!name.lowercase(Locale.US).endsWith(".mp3")) continue
+                val fTitle = f.optString("title").ifBlank { name.substringBeforeLast('.').replace('_', ' ') }
+                val dur = f.optString("length").substringBefore('.').toIntOrNull() ?: 0
+                val encName = encode(name)
+                out.add(
+                    Candidate(
+                        id = "$id/$name",
+                        artist = creator,
+                        title = fTitle,
+                        durationSec = dur,
+                        bitrate = f.optInt("bitrate", 0),
+                        downloadEnabled = true,
+                        url = "https://archive.org/download/$id/$encName",
+                    )
+                )
+                taken++
+            }
+        }
+        return out
+    }
+
+    // ── Cobalt (YouTube → MP3) + YouTube search scrape ──────────────────────
+
+    private fun searchYouTube(artist: String, title: String): List<Candidate> {
+        val q = encode("$artist $title".trim())
+        val html = getText("https://www.youtube.com/results?search_query=$q", ua = BROWSER_UA)
+        val chunks = html.split("\"videoRenderer\":{").drop(1).take(8)
+        val out = mutableListOf<Candidate>()
+        for (chunk in chunks) {
+            val vid = Regex("\"videoId\":\"([A-Za-z0-9_-]{11})\"").find(chunk)?.groupValues?.get(1) ?: continue
+            val titleM = Regex("\"title\":\\{\"runs\":\\[\\{\"text\":\"((?:[^\"\\\\]|\\\\.)*)\"").find(chunk)
+            val vTitle = unescapeJson(titleM?.groupValues?.get(1) ?: "").trim()
+            if (vTitle.isBlank()) continue
+            val durM = Regex("\"lengthText\":\\{.*?\"simpleText\":\"([0-9:]+)\"").find(chunk)
+            val dur = durM?.let { parseDur(it.groupValues[1]) } ?: 0
+            val ownerM = Regex("\"ownerText\":\\{\"runs\":\\[\\{\"text\":\"((?:[^\"\\\\]|\\\\.)*)\"").find(chunk)
+            val owner = unescapeJson(ownerM?.groupValues?.get(1) ?: "").trim()
+            out.add(
+                Candidate(
+                    id = vid,
+                    artist = owner,
+                    title = vTitle,
+                    durationSec = dur,
+                    bitrate = 0,
+                    downloadEnabled = true,
+                    url = "https://www.youtube.com/watch?v=$vid",
+                    yt = true,
+                )
+            )
+        }
+        return out
+    }
+
+    private fun downloadCobalt(ctx: Context, c: Candidate, jobId: String, apiUrl: String, apiKey: String): Pair<File, String>? {
+        if (apiUrl.isBlank()) return null
+        val base = apiUrl.trim().trimEnd('/') + "/"
+        val body = JSONObject()
+            .put("url", c.url)
+            .put("downloadMode", "audio")
+            .put("audioFormat", "mp3")
+            .put("audioBitrate", "320")
+        val rb = Request.Builder()
+            .url(base)
+            .header("Accept", "application/json")
+            .header("Content-Type", "application/json")
+        if (apiKey.isNotBlank()) rb.header("Authorization", "Api-Key ${apiKey.trim()}")
+        val req = rb.post(body.toString().toRequestBody(jsonType)).build()
+        val dlUrl = http.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) throw HttpError(resp.code, "cobalt HTTP ${resp.code}")
+            val root = JSONObject(resp.body?.string() ?: "{}")
+            val st = root.optString("status")
+            if (st == "error") {
+                val code = root.optJSONObject("error")?.optString("code") ?: "error"
+                throw RuntimeException("cobalt: $code")
+            }
+            root.optString("url")
+        }
+        if (dlUrl.isBlank()) throw RuntimeException("cobalt: пустой ответ")
+        return downloadToTemp(ctx, dlUrl, jobId, "cobalt", mapOf("Accept" to "*/*"))
+            ?: throw RuntimeException("cobalt: файл не скачался")
+    }
+
+    private fun unescapeJson(s: String): String {
+        if (!s.contains('\\')) return s
+        val sb = StringBuilder(s.length)
+        var i = 0
+        while (i < s.length) {
+            val c = s[i]
+            if (c == '\\' && i + 1 < s.length) {
+                val n = s[i + 1]
+                when (n) {
+                    'u' -> {
+                        if (i + 6 <= s.length) {
+                            val code = s.substring(i + 2, i + 6).toIntOrNull(16)
+                            if (code != null) {
+                                sb.append(code.toChar())
+                                i += 6
+                                continue
+                            }
+                        }
+                        sb.append(n)
+                        i += 2
+                    }
+                    'n' -> { sb.append('\n'); i += 2 }
+                    't' -> { sb.append('\t'); i += 2 }
+                    '"' -> { sb.append('"'); i += 2 }
+                    '\\' -> { sb.append('\\'); i += 2 }
+                    '/' -> { sb.append('/'); i += 2 }
+                    else -> { sb.append(n); i += 2 }
+                }
+            } else {
+                sb.append(c)
+                i++
+            }
+        }
+        return sb.toString()
+    }
+
+    private fun downloadToTemp(
+        ctx: Context,
+        url: String,
+        jobId: String,
+        source: String,
+        headers: Map<String, String> = emptyMap(),
+    ): Pair<File, String>? {
         val dir = File(ctx.cacheDir, "full").apply { mkdirs() }
         val tmp = File(dir, "full_${jobId}_$source.mp3")
-        val req = Request.Builder()
+        val rb = Request.Builder()
             .url(url)
             .header("User-Agent", UA)
-            .get()
-            .build()
-        http.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) return null
+        headers.forEach { (k, v) -> rb.header(k, v) }
+        http.newCall(rb.get().build()).execute().use { resp ->
+            if (!resp.isSuccessful) throw HttpError(resp.code, "HTTP ${resp.code}")
             val body = resp.body ?: return null
             val md = MessageDigest.getInstance("SHA-256")
             var total = 0L

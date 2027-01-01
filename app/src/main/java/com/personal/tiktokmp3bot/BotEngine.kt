@@ -30,6 +30,8 @@ data class TrackRecognition(
     val coverUrl: String = "",
 )
 
+class ScanException(message: String, val human: String) : RuntimeException(message)
+
 class BotEngine(private val ctx: Context) {
     private val client = OkHttpClient.Builder()
         .connectTimeout(20, TimeUnit.SECONDS)
@@ -55,16 +57,23 @@ class BotEngine(private val ctx: Context) {
     fun makeJobId(): String = UUID.randomUUID().toString().replace("-", "").take(4).uppercase(Locale.US)
 
     fun humanizeError(err: Throwable): String {
-        val raw = (err.message ?: "").lowercase(Locale.US)
+        if (err is ScanException) return err.human
+        return humanFromRaw((err.message ?: "").lowercase(Locale.US))
+    }
+
+    fun humanFromRaw(rawLower: String): String {
+        val raw = rawLower.lowercase(Locale.US)
         return when {
-            listOf("limit", "1 request", "429", "too many", "rate").any { raw.contains(it) } ->
+            listOf("cloudflare", "captcha", "403", "html", "блокир").any { raw.contains(it) } ->
+                "Сервис TikTok временно блокирует запросы с этого подключения. Попробуй через минуту или переключись на Wi-Fi."
+            listOf("limit", "1 request", "429", "too many", "rate", "перегруж").any { raw.contains(it) } ->
                 "Сервис временно перегружен из-за очереди ссылок. Попробуй через пару секунд."
-            listOf("private", "unavailable", "not available", "deleted", "404").any { raw.contains(it) } ->
+            listOf("private", "unavailable", "not available", "deleted", "404", "удал").any { raw.contains(it) } ->
                 "Это видео удалено, скрыто или закрыто настройками приватности."
-            listOf("geo", "country", "region").any { raw.contains(it) } ->
+            listOf("geo", "country", "region", "регион").any { raw.contains(it) } ->
                 "Ролик недоступен в этом регионе."
-            listOf("timeout", "connection", "unknownhost", "ssl").any { raw.contains(it) } ->
-                "Пропала связь или сайт отвечает слишком долго. Попробуй чуть позже."
+            listOf("timeout", "connection", "unknownhost", "ssl", "связ", "сет").any { raw.contains(it) } ->
+                "Пропала связь или сайт отвечает слишком долго. Проверь интернет и попробуй ещё раз."
             listOf("too big", "413").any { raw.contains(it) } ->
                 "Файл получился слишком большим для отправки в Telegram (лимит 50 МБ)."
             else -> "Не получилось достать музыку из этого ролика. Попробуй прислать ссылку ещё раз."
@@ -309,46 +318,195 @@ class BotEngine(private val ctx: Context) {
         return listOf("limit", "1 request", "429", "too many", "rate", "busy").any { low.contains(it) }
     }
 
-    fun fetchTikTokAudio(url: String, jobId: String): JSONObject {
+    private fun parseTikwmData(rawBody: String, httpCode: Int): JSONObject {
+        if (httpCode == 429) throw RuntimeException("HTTP 429 rate limit")
+        if (httpCode == 403) throw RuntimeException("HTTP 403 (блокировка/Cloudflare)")
+        val trimmed = rawBody.trim()
+        if (trimmed.startsWith("<")) {
+            throw RuntimeException("вернул HTML вместо JSON (блокировка/Cloudflare, HTTP $httpCode)")
+        }
+        val root = try {
+            JSONObject(trimmed)
+        } catch (e: Throwable) {
+            throw RuntimeException("некорректный ответ сервера: ${trimmed.take(80)}")
+        }
+        if (root.optInt("code", -1) != 0) {
+            throw RuntimeException("ошибка API: ${root.optString("msg", "code ${root.optInt("code", -1)}")}")
+        }
+        val data = root.optJSONObject("data") ?: throw RuntimeException("пустой ответ API")
+        val mi = data.optJSONObject("music_info")
+        val audio = data.optString("music").ifBlank { mi?.optString("play") ?: "" }
+        if (audio.isBlank()) throw RuntimeException("в ответе нет ссылки на звук")
+        return data
+    }
+
+    private fun fetchTikwmHost(host: String, url: String, jobId: String, maxAttempts: Int): JSONObject {
         val encoded = URLEncoder.encode(url, "UTF-8")
         var lastErr: Throwable? = null
-
-        for (attempt in 1..3) {
+        for (attempt in 1..maxAttempts) {
             synchronized(tikwmLock) {
                 val now = System.currentTimeMillis()
                 val waitMs = 1500L - (now - lastTikwmCallMs)
                 if (waitMs > 0) Thread.sleep(waitMs)
                 lastTikwmCallMs = System.currentTimeMillis()
             }
-
             try {
                 val req = Request.Builder()
-                    .url("https://www.tikwm.com/api/?url=$encoded")
+                    .url("https://$host/api/?url=$encoded")
                     .header("User-Agent", "Mozilla/5.0")
                     .get()
                     .build()
                 client.newCall(req).execute().use { resp ->
-                    val rawBody = resp.body?.string() ?: "{}"
-                    if (resp.code == 429) throw RuntimeException("HTTP 429 rate limit")
-                    val root = JSONObject(rawBody)
-                    if (root.optInt("code", -1) != 0) {
-                        throw RuntimeException(root.optString("msg", "TikTok API error"))
-                    }
-                    return root.getJSONObject("data")
+                    val rawBody = resp.body?.string() ?: ""
+                    return parseTikwmData(rawBody, resp.code)
                 }
             } catch (e: Throwable) {
                 lastErr = e
                 val msg = e.message ?: ""
-                if (attempt < 3 && (isRateLimitMsg(msg) || msg.lowercase(Locale.US).contains("timeout"))) {
+                val low = msg.lowercase(Locale.US)
+                if (attempt < maxAttempts && (isRateLimitMsg(msg) || low.contains("timeout") || low.contains("html"))) {
                     val backoffMs = 1800L * attempt
-                    BotState.log("[#$jobId] Лимит API / таймаут (попытка $attempt/3), жду ${backoffMs}мс: $msg")
+                    BotState.log("[#$jobId] $host: повтор $attempt/$maxAttempts через ${backoffMs}мс: $msg")
                     Thread.sleep(backoffMs)
                 } else {
                     throw e
                 }
             }
         }
-        throw lastErr ?: RuntimeException("TikTok API error")
+        throw lastErr ?: RuntimeException("ошибка API")
+    }
+
+    /** v1.3 fallback: direct TikTok web page (no third-party API). Parses __UNIVERSAL_DATA_FOR_REHYDRATION__. */
+    private fun fetchViaTikTokWeb(url: String, jobId: String): JSONObject {
+        val req = Request.Builder()
+            .url(url)
+            .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+            .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+            .header("Accept-Language", "en-US,en;q=0.9,ru;q=0.8")
+            .get()
+            .build()
+        val html = client.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) throw RuntimeException("HTTP ${resp.code}")
+            resp.body?.string() ?: ""
+        }
+        val m = Regex("<script id=\"__UNIVERSAL_DATA_FOR_REHYDRATION__\"[^>]*>(.*?)</script>", RegexOption.DOT_MATCHES_ALL).find(html)
+        if (m == null) {
+            val low = html.lowercase(Locale.US)
+            if (low.contains("captcha") || low.contains("verify")) throw RuntimeException("показывает проверку (captcha)")
+            throw RuntimeException("страница без данных ролика")
+        }
+        val scope = JSONObject(m.groupValues[1]).optJSONObject("__DEFAULT_SCOPE__")
+        val item = scope?.optJSONObject("webapp.video-detail")?.optJSONObject("itemInfo")?.optJSONObject("itemStruct")
+            ?: throw RuntimeException("ролик удалён или закрыт (нет itemStruct)")
+        val music = item.optJSONObject("music")
+        val playUrl = music?.optString("playUrl", "") ?: ""
+        if (playUrl.isBlank()) throw RuntimeException("в ролике нет дорожки музыки")
+        val video = item.optJSONObject("video")
+        val author = item.optJSONObject("author")
+        BotState.log("[#$jobId] Аудио получено напрямую со страницы TikTok")
+        return JSONObject()
+            .put("music", playUrl)
+            .put("duration", video?.optInt("duration", 0) ?: 0)
+            .put("cover", video?.optString("cover", "") ?: "")
+            .put("title", item.optString("desc", ""))
+            .put("author", JSONObject().put("nickname", author?.optString("nickname", "") ?: ""))
+            .put(
+                "music_info",
+                JSONObject()
+                    .put("title", music?.optString("title", "") ?: "")
+                    .put("author", music?.optString("authorName", "") ?: "")
+                    .put("play", playUrl)
+                    .put("cover", music?.optString("coverLarge", "") ?: "")
+                    .put("duration", music?.optInt("duration", 0) ?: 0)
+            )
+    }
+
+    /** v1.3 fallback: self-hosted cobalt (audio) + TikTok oEmbed for metadata. */
+    private fun fetchViaCobalt(url: String, jobId: String, cfg: BotConfig): JSONObject {
+        val apiUrl = cfg.cobaltApiUrl.trim()
+        if (apiUrl.isBlank()) throw RuntimeException("не настроен (укажи Cobalt URL в настройках)")
+        val base = apiUrl.trimEnd('/') + "/"
+        val body = JSONObject()
+            .put("url", url)
+            .put("downloadMode", "audio")
+            .put("audioFormat", "mp3")
+            .put("audioBitrate", "320")
+        val rb = Request.Builder()
+            .url(base)
+            .header("Accept", "application/json")
+            .header("Content-Type", "application/json")
+        if (cfg.cobaltApiKey.isNotBlank()) rb.header("Authorization", "Api-Key ${cfg.cobaltApiKey.trim()}")
+        val dlUrl = client.newCall(rb.post(body.toString().toRequestBody(jsonType)).build()).execute().use { resp ->
+            if (!resp.isSuccessful) throw RuntimeException("HTTP ${resp.code}")
+            val root = JSONObject(resp.body?.string() ?: "{}")
+            if (root.optString("status") == "error") {
+                throw RuntimeException(root.optJSONObject("error")?.optString("code") ?: "ошибка cobalt")
+            }
+            root.optString("url")
+        }
+        if (dlUrl.isBlank()) throw RuntimeException("пустой ответ")
+        val oembed = runCatching {
+            val enc = URLEncoder.encode(url, "UTF-8")
+            val req = Request.Builder()
+                .url("https://www.tiktok.com/oembed?url=$enc")
+                .header("User-Agent", "Mozilla/5.0")
+                .get()
+                .build()
+            client.newCall(req).execute().use { it.body?.string() ?: "{}" }
+        }.getOrNull()?.let { runCatching { JSONObject(it) }.getOrNull() }
+        val title = oembed?.optString("title", "")?.ifBlank { null } ?: "TikTok Audio"
+        val authorName = oembed?.optString("author_name", "") ?: ""
+        val cover = oembed?.optString("thumbnail_url", "") ?: ""
+        BotState.log("[#$jobId] Аудио получено через cobalt")
+        return JSONObject()
+            .put("music", dlUrl)
+            .put("duration", 0)
+            .put("cover", cover)
+            .put("title", title)
+            .put("author", JSONObject().put("nickname", authorName))
+            .put(
+                "music_info",
+                JSONObject().put("title", title).put("author", authorName).put("play", dlUrl).put("cover", cover)
+            )
+    }
+
+    /** v1.3: TikTok audio chain: tikwm (2 hosts) -> direct TikTok page -> cobalt. Clear reasons on total failure. */
+    fun fetchTikTokAudio(url: String, jobId: String, cfgOverride: BotConfig? = null): JSONObject {
+        val cfg = cfgOverride ?: BotConfig.load(ctx)
+        val reasons = mutableListOf<String>()
+        val sources: List<Pair<String, () -> JSONObject>> = listOf(
+            "tikwm" to { fetchTikwmHost("www.tikwm.com", url, jobId, 3) },
+            "tikwm-alt" to { fetchTikwmHost("tikwm.com", url, jobId, 2) },
+            "tiktok-web" to { fetchViaTikTokWeb(url, jobId) },
+        )
+        for ((name, call) in sources) {
+            try {
+                val data = call()
+                if (reasons.isNotEmpty()) {
+                    BotState.log("[#$jobId] Аудио получено через запасной источник $name. До этого: ${reasons.joinToString("; ")}")
+                }
+                return data
+            } catch (e: Throwable) {
+                val msg = (e.message ?: e.javaClass.simpleName).take(120)
+                reasons.add("$name: $msg")
+                BotState.log("[#$jobId] Источник $name не сработал: $msg")
+            }
+        }
+        if (cfg.cobaltApiUrl.isNotBlank()) {
+            try {
+                val data = fetchViaCobalt(url, jobId, cfg)
+                BotState.log("[#$jobId] Аудио получено через запасной источник cobalt. До этого: ${reasons.joinToString("; ")}")
+                return data
+            } catch (e: Throwable) {
+                val msg = (e.message ?: "ошибка").take(120)
+                reasons.add("cobalt: $msg")
+                BotState.log("[#$jobId] Источник cobalt не сработал: $msg")
+            }
+        } else {
+            reasons.add("cobalt: не настроен")
+        }
+        val detail = reasons.joinToString("; ")
+        throw ScanException(detail, humanFromRaw(detail))
     }
 
     private fun recognizeWithShazamNative(audioBytes: ByteArray, jobId: String): TrackRecognition? {
@@ -623,8 +781,9 @@ class BotEngine(private val ctx: Context) {
 
     fun scanToQueue(url: String, chatId: String, userId: String, msgId: Long): QueueItem {
         val jobId = makeJobId()
+        val cfg = BotConfig.load(ctx)
         BotState.setActivity("Сканирую превью (#$jobId)...")
-        val data = fetchTikTokAudio(url, jobId)
+        val data = fetchTikTokAudio(url, jobId, cfg)
         val musicInfo = data.optJSONObject("music_info")
         val audioUrl = data.optString("music").ifBlank { musicInfo?.optString("play") ?: "" }
         val videoUrl = data.optString("play").ifBlank { data.optString("wmplay", "") }
@@ -650,7 +809,7 @@ class BotEngine(private val ctx: Context) {
         var recCover = coverUrl
         var recognized = false
         var officialSec = 0
-        if (BotConfig.load(ctx).recognizeTracks && audioUrl.isNotBlank() && ShazamNative.isAvailable()) {
+        if (cfg.recognizeTracks && audioUrl.isNotBlank() && ShazamNative.isAvailable()) {
             BotState.setActivity("Определяю трек (#$jobId)...")
             val prefix = runCatching { downloadPrefixBytes(audioUrl, 1_800_000) }.getOrNull()
             if (prefix != null && prefix.isNotEmpty()) {
@@ -692,7 +851,7 @@ class BotEngine(private val ctx: Context) {
     }
 
     fun refreshStreamUrls(item: QueueItem): QueueItem {
-        val data = fetchTikTokAudio(item.tiktokUrl, item.jobId)
+        val data = fetchTikTokAudio(item.tiktokUrl, item.jobId, BotConfig.load(ctx))
         val musicInfo = data.optJSONObject("music_info")
         val audioUrl = data.optString("music").ifBlank { musicInfo?.optString("play") ?: item.audioUrl }
         val videoUrl = data.optString("play").ifBlank { item.videoUrl }
@@ -714,11 +873,17 @@ class BotEngine(private val ctx: Context) {
             return "💿 Полная версия: задача передана ПК"
         }
         BotState.setActivity("Ищу полную версию (#$jobId)...")
-        val full = runCatching {
-            FullTrackFinder.findAndDownload(ctx, artist, title, officialSec, jobId)
+        val outcome = runCatching {
+            FullTrackFinder.findAndDownload(
+                ctx, artist, title, officialSec, jobId,
+                cobaltApiUrl = cfg.cobaltApiUrl,
+                cobaltApiKey = cfg.cobaltApiKey,
+            )
         }.onFailure { e ->
             BotState.log("[#$jobId] Full поиск сбой: ${e.message}")
         }.getOrNull()
+        val full = outcome?.result
+        val attempts = outcome?.attempts ?: ""
         return if (full != null) {
             val fullUri = saveFileCopyToFolder(cfg.saveTreeUri, "Full - $fileName", full.file, jobId)
             if (fullUri.isNotBlank()) full.file.delete()
@@ -731,16 +896,23 @@ class BotEngine(private val ctx: Context) {
                     fullTrackDurationSec = full.durationSec,
                     officialDurationSec = officialSec,
                     fullTrackNote = "",
+                    fullTrackAttempts = attempts,
                 )
             }
-            BotState.log("[#$jobId] Полная версия сохранена (${full.source}): ${full.durationSec}с")
+            BotState.log("[#$jobId] Полная версия сохранена (${full.source}): ${full.durationSec}с. Источники: $attempts")
             "💿 Полная версия сохранена (${full.source})"
         } else {
+            val note = if (attempts.isBlank()) "Полная версия не найдена" else "Полная версия не найдена: $attempts"
             QueueStore.update(ctx, item.id) {
-                it.copy(fullTrackStatus = "not_found", officialDurationSec = officialSec, fullTrackNote = "Полная версия не найдена")
+                it.copy(
+                    fullTrackStatus = "not_found",
+                    officialDurationSec = officialSec,
+                    fullTrackNote = note,
+                    fullTrackAttempts = attempts,
+                )
             }
-            BotState.log("[#$jobId] Полная версия не найдена")
-            "💿 Полная версия не найдена"
+            BotState.log("[#$jobId] Полная версия не найдена. Источники: $attempts")
+            "💿 $note"
         }
     }
 
@@ -1120,13 +1292,22 @@ class BotEngine(private val ctx: Context) {
                     failedUrls.add(url)
                     BotState.log("[#$jobId] Ошибка сканирования: ${err.message}")
                     if (urls.size == 1) {
+                        val human = humanizeError(err)
+                        val detail = (err.message ?: "").trim().take(200)
+                        val text = buildString {
+                            append("😔 Не получилось прочитать ролик.\n").append(human)
+                            if (detail.isNotBlank() && !human.contains(detail)) {
+                                append("\nПричина: ").append(detail)
+                            }
+                            append("\n\n🔗 ").append(url).append("\nКод обращения: #").append(jobId)
+                        }
                         runCatching {
                             tgPost(
                                 cfg.botToken,
                                 "sendMessage",
                                 JSONObject()
                                     .put("chat_id", chatId)
-                                    .put("text", "😔 Не получилось прочитать ролик.\n${humanizeError(err)}\n\n🔗 $url\nКод обращения: #$jobId")
+                                    .put("text", text)
                                     .put("reply_to_message_id", msgId)
                             )
                         }

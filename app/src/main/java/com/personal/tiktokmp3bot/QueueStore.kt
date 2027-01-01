@@ -49,6 +49,8 @@ data class QueueItem(
     val fullTrackDurationSec: Int = 0,
     val fullTrackNote: String = "",
     val recognized: Boolean = false,
+    // v1.3 per-source full-track status: "zaycev:absent;soundcloud:ok;..."
+    val fullTrackAttempts: String = "",
 ) {
     fun toJson(): JSONObject = JSONObject()
         .put("id", id)
@@ -84,6 +86,7 @@ data class QueueItem(
         .put("fullTrackDurationSec", fullTrackDurationSec)
         .put("fullTrackNote", fullTrackNote)
         .put("recognized", recognized)
+        .put("fullTrackAttempts", fullTrackAttempts)
 
     companion object {
         fun fromJson(o: JSONObject): QueueItem {
@@ -124,6 +127,7 @@ data class QueueItem(
                 fullTrackDurationSec = o.optInt("fullTrackDurationSec", 0),
                 fullTrackNote = o.optString("fullTrackNote", ""),
                 recognized = o.optBoolean("recognized", false),
+                fullTrackAttempts = o.optString("fullTrackAttempts", ""),
             )
         }
     }
