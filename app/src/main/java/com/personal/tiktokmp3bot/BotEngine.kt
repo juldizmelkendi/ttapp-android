@@ -468,13 +468,15 @@ class BotEngine(private val ctx: Context) {
         val playUrl = music?.optString("playUrl", "") ?: ""
         if (playUrl.isBlank()) throw RuntimeException("в ролике нет дорожки музыки")
         val video = item.optJSONObject("video")
-        val videoPlay = extractTikTokVideoPlayUrl(video)
+        val videoPlays = extractTikTokVideoPlayUrls(video)
+        val videoPlay = videoPlays.firstOrNull() ?: ""
         val author = item.optJSONObject("author")
         BotState.log("[#$jobId] Аудио получено напрямую со страницы TikTok")
         return JSONObject()
             .put("music", playUrl)
             .put("play", videoPlay)
             .put("wmplay", videoPlay)
+            .put("playCandidates", JSONArray(videoPlays))
             .put("duration", video?.optInt("duration", 0) ?: 0)
             .put("cover", video?.optString("cover", "") ?: "")
             .put("title", item.optString("desc", ""))
@@ -490,23 +492,26 @@ class BotEngine(private val ctx: Context) {
             )
     }
 
-    /** v1.4.1: ссылка на видеопоток для предпросмотра из TikTok web itemStruct.video. */
-    private fun extractTikTokVideoPlayUrl(video: JSONObject?): String {
-        if (video == null) return ""
-        for (k in listOf("playAddr", "downloadAddr", "playApi", "downloadAddrH265", "playAddrH265")) {
-            val u = video.optString(k, "").trim()
-            if (u.startsWith("http")) return u
-        }
-        val infos = video.optJSONArray("bitrateInfo") ?: return ""
-        for (i in 0 until infos.length()) {
-            val playAddr = infos.optJSONObject(i)?.optJSONObject("PlayAddr") ?: continue
-            val urls = playAddr.optJSONArray("UrlList") ?: continue
-            for (j in 0 until urls.length()) {
-                val u = urls.optString(j, "").trim()
-                if (u.startsWith("http")) return u
+    /** v1.4.4: все кандидаты на видео. Прямые CDN из bitrateInfo — первыми: playAddr (aweme/v1/play) почти всегда 403. */
+    private fun extractTikTokVideoPlayUrls(video: JSONObject?): List<String> {
+        if (video == null) return emptyList()
+        val out = linkedSetOf<String>()
+        val infos = video.optJSONArray("bitrateInfo")
+        if (infos != null) {
+            for (i in 0 until infos.length()) {
+                val playAddr = infos.optJSONObject(i)?.optJSONObject("PlayAddr") ?: continue
+                val urls = playAddr.optJSONArray("UrlList") ?: continue
+                for (j in 0 until urls.length()) {
+                    val u = urls.optString(j, "").trim()
+                    if (u.startsWith("http")) out.add(u)
+                }
             }
         }
-        return ""
+        for (k in listOf("playAddr", "downloadAddr", "playApi", "downloadAddrH265", "playAddrH265")) {
+            val u = video.optString(k, "").trim()
+            if (u.startsWith("http")) out.add(u)
+        }
+        return out.toList()
     }
 
     /** v1.3 fallback: self-hosted cobalt (audio) + TikTok oEmbed for metadata. */
@@ -896,10 +901,13 @@ class BotEngine(private val ctx: Context) {
         val data = fetchTikTokAudio(url, jobId, cfg)
         val musicInfo = data.optJSONObject("music_info")
         val audioUrl = data.optString("music").ifBlank { musicInfo?.optString("play") ?: "" }
-        // v1.4.3: проверяем ссылку на видео ДО сохранения в очередь, иначе битый playAddr (403) застаёт превью врасплох
-        val videoUrl = listOf(data.optString("play"), data.optString("wmplay"))
-            .map { it.trim() }.filter { it.startsWith("http") }.distinct()
-            .firstOrNull { isVideoUrlPlayable(it) } ?: ""
+        // v1.4.4: все кандидаты (прямые CDN из bitrateInfo первыми), выбираем первый играбельный на устройстве
+        val videoCands = videoCandidatesFrom(data)
+        val playableVideo = videoCands.firstOrNull { isVideoUrlPlayable(it) }
+        if (videoCands.isNotEmpty()) {
+            BotState.log("[#$jobId] Видео-кандидатов: ${videoCands.size}; играбельная: " + (playableVideo?.let { runCatching { Uri.parse(it).host }.getOrNull() } ?: "нет"))
+        }
+        val videoUrl = playableVideo ?: ""
         val coverUrl = musicInfo?.optString("cover")?.ifBlank { null }
             ?: data.optString("cover", "")
         val title = musicInfo?.optString("title")?.ifBlank { null }
@@ -996,16 +1004,22 @@ class BotEngine(private val ctx: Context) {
         return host.contains("tiktok") || host.contains("tiktokcdn") || host.contains("byteoversea") || host.contains("ibyteimg")
     }
 
+    /** v1.4.4: все кандидаты на видео из ответа источника (playCandidates + play/wmplay), без дублей. */
+    private fun videoCandidatesFrom(data: JSONObject): List<String> {
+        val out = mutableListOf<String>()
+        val arr = data.optJSONArray("playCandidates")
+        if (arr != null) for (i in 0 until arr.length()) out.add(arr.optString(i))
+        out.add(data.optString("play"))
+        out.add(data.optString("wmplay"))
+        return out.map { it.trim() }.filter { it.startsWith("http") }.distinct()
+    }
+
     fun refreshStreamUrls(item: QueueItem): QueueItem {
         val data = fetchTikTokAudio(item.tiktokUrl, item.jobId, BotConfig.load(ctx))
         val musicInfo = data.optJSONObject("music_info")
         val audioUrl = data.optString("music").ifBlank { musicInfo?.optString("play") ?: item.audioUrl }
-        // v1.4.2: берём только проверенную ссылку на видео, иначе оставляем прежнюю
-        val videoCandidates = listOf(data.optString("play"), data.optString("wmplay"))
-            .map { it.trim() }
-            .filter { it.startsWith("http") }
-            .distinct()
-        val freshVideo = videoCandidates.firstOrNull { isVideoUrlPlayable(it) }
+        // v1.4.4: все кандидаты, берём первый играбельный, иначе оставляем прежнюю ссылку
+        val freshVideo = videoCandidatesFrom(data).firstOrNull { isVideoUrlPlayable(it) }
         val videoUrl = freshVideo ?: item.videoUrl
         val coverUrl = musicInfo?.optString("cover")?.ifBlank { null }
             ?: data.optString("cover", item.coverUrl)
