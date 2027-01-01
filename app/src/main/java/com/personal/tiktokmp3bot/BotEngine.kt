@@ -1,10 +1,15 @@
 package com.personal.tiktokmp3bot
 
-import com.personal.tiktokmp3bot.core.*
-import com.personal.tiktokmp3bot.network.*
-import com.personal.tiktokmp3bot.sync.*
-import com.personal.tiktokmp3bot.service.*
-import com.personal.tiktokmp3bot.ui.*
+import com.personal.tiktokmp3bot.core.BotConfig
+import com.personal.tiktokmp3bot.core.BotState
+import com.personal.tiktokmp3bot.core.QueueItem
+import com.personal.tiktokmp3bot.core.QueueStatus
+import com.personal.tiktokmp3bot.core.QueueStore
+import com.personal.tiktokmp3bot.core.UserStore
+import com.personal.tiktokmp3bot.network.FullTrackFinder
+import com.personal.tiktokmp3bot.network.VideoTextRecognizer
+import com.personal.tiktokmp3bot.sync.LanSyncClient
+
 import com.personal.tiktokmp3bot.recognize.RecognitionMatching
 import com.personal.tiktokmp3bot.recognize.AudioSampler
 import com.personal.tiktokmp3bot.recognize.DurationLookup
@@ -27,8 +32,6 @@ import com.personal.tiktokmp3bot.ingest.probe.VideoUrlProbe
 import com.personal.tiktokmp3bot.ingest.sources.CobaltSource
 import com.personal.tiktokmp3bot.ingest.sources.TikwmSource
 import com.personal.tiktokmp3bot.ingest.sources.TikTokWebSource
-import com.personal.tiktokmp3bot.R
-import com.personal.tiktokmp3bot.BuildConfig
 
 import android.content.Context
 import android.net.Uri
@@ -202,7 +205,7 @@ class BotEngine(private val ctx: Context) {
                 .put("chat_id", chatId)
                 .put("text", text)
                 .put("reply_markup", keyboard)
-            if (replyToMsgId > 0L) body.put("reply_to_message_id", replyToMsgId)
+            if (replyToMsgId > 0L) body.put("reply_to_message_id", replyToMsgId).put("allow_sending_without_reply", true)
             tgPost(cfg.botToken, "sendMessage", body)
         }
     }
@@ -251,6 +254,7 @@ class BotEngine(private val ctx: Context) {
             .addFormDataPart("audio", fileName, audioFile.asRequestBody(audioMime))
         if (replyToMsgId > 0L) {
             mp.addFormDataPart("reply_to_message_id", replyToMsgId.toString())
+            mp.addFormDataPart("allow_sending_without_reply", "true")
         }
         if (replyMarkup != null) {
             mp.addFormDataPart("reply_markup", replyMarkup.toString())
@@ -528,6 +532,7 @@ class BotEngine(private val ctx: Context) {
                     .put("chat_id", chatId)
                     .put("text", text)
                     .put("reply_to_message_id", replyToMsgId)
+                    .put("allow_sending_without_reply", true)
                     .put("reply_markup", kb)
             )
             val newId = res.getJSONObject("result").optLong("message_id")
@@ -1227,6 +1232,7 @@ class BotEngine(private val ctx: Context) {
                         .put("chat_id", chatId)
                         .put("text", "Привет! Присылай ссылки на TikTok — я сложу их в очередь с превью, а ты сможешь скачать MP3 кнопкой ниже или прямо в приложении 🎵")
                         .put("reply_to_message_id", msgId)
+                        .put("allow_sending_without_reply", true)
                         .put("reply_markup", buildMenuKeyboard())
                 )
             }
@@ -1264,6 +1270,7 @@ class BotEngine(private val ctx: Context) {
                             .put("chat_id", chatId)
                             .put("text", "Пришли ссылку на TikTok 🎵\n\nКнопки ниже — статус бота, очередь и помощь.")
                             .put("reply_to_message_id", msgId)
+                            .put("allow_sending_without_reply", true)
                             .put("reply_markup", buildMenuKeyboard())
                     )
                 }
@@ -1289,6 +1296,7 @@ class BotEngine(private val ctx: Context) {
                         .put("chat_id", chatId)
                         .put("text", ack)
                         .put("reply_to_message_id", msgId)
+                        .put("allow_sending_without_reply", true)
                 )
                 statusMsgId = res.optJSONObject("result")?.optLong("message_id") ?: 0L
             }

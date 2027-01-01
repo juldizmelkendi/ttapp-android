@@ -1,9 +1,9 @@
-# AS-IS (v1.9.2) — краткая карта
+# AS-IS (v1.9.3) — краткая карта
 
-Полный тирдаун: docs/ALMANAC.md (часть I). Здесь — актуальная сводка на `v1.9.2`.
+Полный тирдаун: docs/ALMANAC.md (часть I). Здесь — актуальная сводка на `v1.9.3`.
 
 ## Модули
-- `BotEngine.kt` (root, 1357) — оркестратор очереди, Telegram-хендлеров и фолбэков (сокращён с 2024 → 1473 → 1357).
+- `BotEngine.kt` (root, 1357, `allow_sending_without_reply` во всех 6 reply-вызовах) — оркестратор очереди, Telegram-хендлеров и фолбэков (сокращён с 2024 → 1473 → 1357).
 - `MainActivity.kt` (ui, 1297) — основной экран настроек, очереди и LAN-синхронизации.
 - `FullTrackFinder.kt` (network, 921) — 7 источников [scope: изоляция, не расширение].
 - `LanSyncClient.kt` (sync, 471) — LAN-протокол (`takeBotFromPc` ждёт подтверждение `bot_stop`).
@@ -15,25 +15,24 @@
   - `ingest/limiter/` — `TikTokRateLimiter` (`RateLimiterTest`).
   - `ingest/probe/` — `VideoUrlProbe`.
   - `ingest/resolver/` — `TikTokCookieJar`, `ShortUrlResolver` (`ShortUrlResolverTest`).
-  - `ingest/sources/` — `TikwmSource`, `TikTokWebSource`, `CobaltSource` (`SourceParsersTest`, `CobaltSourceTest`).
+  - `ingest/sources/` — `TikwmSource`, `TikTokWebSource`, `CobaltSource` (`error.code` на `4xx/5xx`, `SourceParsersTest`, `CobaltSourceTest`).
   - `media/` — `Downloader`, `FileSaver` (+ тесты).
   - `recognize/` — `AudioSampler`, `DurationLookup`, `RecognitionEngines`, `RecognitionMatching` (+ тесты).
   - `telegram/` — `TelegramApi`, `TypingHeartbeat`, `MessageCleanup`, `MenuBuilder`, `ButtonsBuilder`, `StatusTextBuilder` (+ тесты).
 - Прочие: `AppUpdater`, `UserStore`, `BotState`, `VideoTextRecognizer` (ML Kit OCR + `TikTokCookieJar`/`Referer`), `TrackRecorder`, `SecurePrefs`, `BotConfig`, `UiFeedback`, `ShazamNative`, `lib.rs`.
 
-## Закрытые находки (`v1.9.1`–`v1.9.2`)
+## Закрытые находки (`v1.9.1`–`v1.9.3`)
 - **F9**: явный `cleartextTrafficPermitted="false"` для всех внешних доменов в `network_security_config.xml`.
 - **F10**: UDP-discovery не подставляет существующий токен для нового/неподтверждённого `deviceId`.
 - **F11**: `continue-on-error` снят с `cargo-ndk` в CI.
 - **F16**: телефон не запускает polling, если `bot_stop` на ПК не подтверждён (защита от `409 Conflict`).
 - **F17**: добавлен `RECEIVE_BOOT_COMPLETED` и `BootReceiver`.
 - **OCR / F2**: `VideoTextRecognizer` использует `TikTokCookieJar.shared` и `Referer` для TikTok CDN; убраны wildcard-импорты.
-- **Тесты**: 15 JVM-тест-файлов в `app/src/test/`.
+- **Тесты**: 16 JVM-тест-файлов в `app/src/test/`.
 - **STE-доки**: 8 модулей в `docs/en/modules/`.
 
 ## Открытые находки
 - God-файлы: `BotEngine.kt` (1357), `MainActivity.kt` (1297), `activity_main.xml` (1580).
-- Wildcard-импорты в старых модулях (`F2`).
 - `Thread.sleep` в retry-ветке `fetchTikwmHost` (`F3`).
 - `assembleDebug` в CI без release keystore (`F12`), bundled ML Kit ~52 МБ (`F14`), `security-crypto:1.1.0-alpha06` (`F15`).
 

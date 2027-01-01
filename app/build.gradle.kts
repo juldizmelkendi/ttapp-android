@@ -17,8 +17,8 @@ android {
         applicationId = "com.personal.tiktokmp3bot"
         minSdk = 26
         targetSdk = 35
-        versionCode = 19
-        versionName = "1.9.2"
+        versionCode = 20
+        versionName = "1.9.3"
     }
 
     buildTypes {

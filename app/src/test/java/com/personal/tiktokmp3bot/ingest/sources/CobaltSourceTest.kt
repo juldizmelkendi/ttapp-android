@@ -22,7 +22,17 @@ class CobaltSourceTest {
         assertEquals("https://cdn.example/a.mp3", ok)
 
         val errCode = runCatching { CobaltSource.parseCobaltUrl("{}", 502) }.exceptionOrNull()
-        assertEquals("HTTP 502", errCode?.message)
+        assertEquals("HTTP 502: {}", errCode?.message)
+
+        val err400Json = runCatching {
+            CobaltSource.parseCobaltUrl("""{"status":"error","error":{"code":"error.api.content.video.unavailable"}}""", 400)
+        }.exceptionOrNull()
+        assertEquals("HTTP 400: error.api.content.video.unavailable", err400Json?.message)
+
+        val err400Plain = runCatching {
+            CobaltSource.parseCobaltUrl("bad request", 400)
+        }.exceptionOrNull()
+        assertEquals("HTTP 400: bad request", err400Plain?.message)
 
         val apiErr = runCatching {
             CobaltSource.parseCobaltUrl("""{"status":"error","error":{"code":"error.api.link.invalid"}}""", 200)

@@ -1,11 +1,21 @@
 package com.personal.tiktokmp3bot.ui
 
-import com.personal.tiktokmp3bot.*
-import com.personal.tiktokmp3bot.core.*
-import com.personal.tiktokmp3bot.network.*
-import com.personal.tiktokmp3bot.sync.*
-import com.personal.tiktokmp3bot.service.*
-import com.personal.tiktokmp3bot.ui.*
+import com.personal.tiktokmp3bot.BotEngine
+import com.personal.tiktokmp3bot.ShazamNative
+import com.personal.tiktokmp3bot.core.AccessMode
+import com.personal.tiktokmp3bot.core.BotConfig
+import com.personal.tiktokmp3bot.core.BotState
+import com.personal.tiktokmp3bot.core.LogEntry
+import com.personal.tiktokmp3bot.core.QueueItem
+import com.personal.tiktokmp3bot.core.QueueStatus
+import com.personal.tiktokmp3bot.core.QueueStore
+import com.personal.tiktokmp3bot.core.UiFeedback
+import com.personal.tiktokmp3bot.core.UserStore
+import com.personal.tiktokmp3bot.network.AppUpdater
+import com.personal.tiktokmp3bot.network.UpdateCheckResult
+import com.personal.tiktokmp3bot.sync.LanSyncClient
+import com.personal.tiktokmp3bot.service.BotForegroundService
+
 import com.personal.tiktokmp3bot.R
 import com.personal.tiktokmp3bot.BuildConfig
 

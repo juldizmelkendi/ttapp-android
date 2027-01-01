@@ -1,13 +1,12 @@
 package com.personal.tiktokmp3bot.service
 
-import com.personal.tiktokmp3bot.*
-import com.personal.tiktokmp3bot.core.*
-import com.personal.tiktokmp3bot.network.*
-import com.personal.tiktokmp3bot.sync.*
-import com.personal.tiktokmp3bot.service.*
-import com.personal.tiktokmp3bot.ui.*
+import com.personal.tiktokmp3bot.BotEngine
+import com.personal.tiktokmp3bot.core.BotConfig
+import com.personal.tiktokmp3bot.core.BotState
+import com.personal.tiktokmp3bot.core.QueueStore
+import com.personal.tiktokmp3bot.ui.MainActivity
+
 import com.personal.tiktokmp3bot.R
-import com.personal.tiktokmp3bot.BuildConfig
 
 import android.app.Notification
 import android.app.NotificationChannel

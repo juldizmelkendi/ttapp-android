@@ -796,3 +796,28 @@ media/интерфейсы; не копировать.
 ### 40.5 Принцип
 Переиспользование через общий core/common + интерфейсы; дублирование устраняется
 постепенно (поведение 1:1); расхождения (fmtUptime) сводятся осознанно.
+
+## Статус исполнения (v1.9.3, versionCode 20)
+
+Закрыто поверх базового `v1.9.1` (`eecd679`):
+- **F1 (декомпозиция `BotEngine.kt`)**: сокращён `1473 → 1357` строк (после `+5` строк `allow_sending_without_reply`). Вынесены чистые модули: `ingest/limiter/RateLimiter.kt`, `ingest/resolver/ShortUrlResolver.kt`, `ingest/sources/CobaltSource.kt`, `telegram/render/ButtonsBuilder.kt`, `telegram/render/StatusTextBuilder.kt`.
+- **F2 (wildcard-импорты) — ЗАКРЫТО**: `0` wildcard-импортов во всём `app/src/main/java`.
+- **F9 (cleartext)**: строгий HTTPS добавлен для всех внешних доменов (`tiktok.com`, `tiktokcdn.com`, `byteoversea.com`, `ibyteimg.com`, `muscdn.com`, `ttwstatic.com`, `itunes.apple.com` и ранее добавленных API) в `network_security_config.xml`.
+- **F10 (UDP-discovery)**: `lanDiscoverBtn` подставляет существующий токен только при совпадении `deviceId`.
+- **F11 (CI `cargo-ndk`)**: `continue-on-error` снят; зелёная сборка `#68` (`0dc5e2a`).
+- **F16 (`takeBotFromPc`)**: телефон не стартует polling без подтверждения `bot_stop` (защита от `409 Conflict`).
+- **F17 (`BootReceiver`)**: добавлен `RECEIVE_BOOT_COMPLETED` и `service/BootReceiver.kt`.
+- **Боевые фиксы (`v1.9.2`–`v1.9.3`)**:
+  - `VideoTextRecognizer.kt`: подключены `TikTokCookieJar.shared` и `Referer: https://www.tiktok.com/` — OCR работает без `HTTP 403` (подтверждено в логах `v1.9.2`).
+  - `BotEngine.kt`: добавлен `allow_sending_without_reply = true` во все 6 вызовов с `reply_to_message_id` (фикс `Bad Request: message to be replied not found`).
+  - `CobaltSource.kt`: парсинг `error.code` / фрагмента тела на `HTTP 4xx/5xx` вместо голого `HTTP 400`.
+- **Тесты**: `16` JVM-тест-файлов (`+6`: `RateLimiterTest`, `ButtonsBuilderTest`, `CobaltSourceTest`, `StatusTextBuilderTest`, `ShortUrlResolverTest`, `AppUpdaterVersionTest`).
+- **Документация (ASD-STE100)**: `8` модулей в `docs/en/modules/` (`0` предупреждений по `ste_lint.py` в `#68`).
+
+Открытый бэклог:
+- `F1`: дальнейшая декомпозиция `BotEngine.kt` (1357) и `MainActivity.kt` (1297).
+- `F3`: `Thread.sleep` в retry-ветке `fetchTikwmHost`.
+- `F12`: release keystore / `signingConfigs` (если потребуется).
+- `F14`: bundled ML Kit ~52 МБ (также кириллица требует отдельной модели/скрипта).
+- `F15`: `security-crypto:1.1.0-alpha06`.
+- CI: обновление устаревших GitHub Actions (Node.js 20 / `setup-java@v4` warnings).

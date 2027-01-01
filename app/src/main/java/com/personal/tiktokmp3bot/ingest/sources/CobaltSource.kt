@@ -15,10 +15,15 @@ object CobaltSource {
         .put("audioBitrate", "320")
 
     fun parseCobaltUrl(rawBody: String, httpCode: Int): String {
-        if (httpCode !in 200..299) throw RuntimeException("HTTP $httpCode")
-        val root = JSONObject(rawBody.ifBlank { "{}" })
+        val root = runCatching { JSONObject(rawBody.ifBlank { "{}" }) }.getOrNull()
+        val apiCode = root?.optJSONObject("error")?.optString("code")?.takeIf { it.isNotBlank() }
+        if (httpCode !in 200..299) {
+            val detail = apiCode ?: rawBody.trim().replace(Regex("\\s+"), " ").take(120)
+            throw RuntimeException(if (detail.isNotBlank()) "HTTP $httpCode: $detail" else "HTTP $httpCode")
+        }
+        if (root == null) throw RuntimeException("некорректный JSON от cobalt")
         if (root.optString("status") == "error") {
-            throw RuntimeException(root.optJSONObject("error")?.optString("code") ?: "ошибка cobalt")
+            throw RuntimeException(apiCode ?: "ошибка cobalt")
         }
         val dlUrl = root.optString("url")
         if (dlUrl.isBlank()) throw RuntimeException("пустой ответ")

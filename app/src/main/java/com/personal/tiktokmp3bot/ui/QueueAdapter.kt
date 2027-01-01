@@ -1,13 +1,11 @@
 package com.personal.tiktokmp3bot.ui
 
-import com.personal.tiktokmp3bot.*
-import com.personal.tiktokmp3bot.core.*
-import com.personal.tiktokmp3bot.network.*
-import com.personal.tiktokmp3bot.sync.*
-import com.personal.tiktokmp3bot.service.*
-import com.personal.tiktokmp3bot.ui.*
+import com.personal.tiktokmp3bot.core.QueueItem
+import com.personal.tiktokmp3bot.core.QueueStatus
+import com.personal.tiktokmp3bot.core.UiFeedback
+import com.personal.tiktokmp3bot.sync.LanSyncClient
+
 import com.personal.tiktokmp3bot.R
-import com.personal.tiktokmp3bot.BuildConfig
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
