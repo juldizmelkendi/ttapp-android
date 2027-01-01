@@ -7,6 +7,7 @@ import com.personal.tiktokmp3bot.service.*
 import com.personal.tiktokmp3bot.ui.*
 import com.personal.tiktokmp3bot.recognize.RecognitionMatching
 import com.personal.tiktokmp3bot.recognize.AudioSampler
+import com.personal.tiktokmp3bot.recognize.DurationLookup
 import com.personal.tiktokmp3bot.core.common.ErrorCatalog
 import com.personal.tiktokmp3bot.core.common.Format
 import com.personal.tiktokmp3bot.core.common.ScanException
@@ -308,26 +309,8 @@ class BotEngine(private val ctx: Context) {
     private fun normTitle(s: String): String =
         RecognitionMatching.normTitle(s)
 
-    private fun fetchOfficialDurationSec(artist: String, title: String): Int {
-        val query = "$artist $title".trim()
-        if (query.isBlank() || title.equals("TikTok Audio", ignoreCase = true)) return 0
-        return runCatching {
-            val encoded = URLEncoder.encode(query, "UTF-8")
-            val url = "https://itunes.apple.com/search?term=$encoded&media=music&limit=1"
-            val req = Request.Builder()
-                .url(url)
-                .header("User-Agent", "TikTokMp3Bot-Android")
-                .build()
-            client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return 0
-                val body = resp.body?.string().orEmpty()
-                val arr = JSONObject(body).optJSONArray("results") ?: return 0
-                if (arr.length() == 0) return 0
-                val ms = arr.getJSONObject(0).optLong("trackTimeMillis", 0L)
-                (ms / 1000L).toInt().coerceAtLeast(0)
-            }
-        }.getOrDefault(0)
-    }
+    private fun fetchOfficialDurationSec(artist: String, title: String): Int =
+        DurationLookup.fetchOfficialDurationSec(client, artist, title)
 
     private fun fmtDur(sec: Int): String = Format.fmtDur(sec)
 
