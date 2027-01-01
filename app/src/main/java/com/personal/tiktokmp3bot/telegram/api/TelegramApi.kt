@@ -113,7 +113,7 @@ object TelegramApi {
             .url("https://api.telegram.org/bot$token/sendAudio")
             .post(mp.build())
             .build()
-        client.newCall(req).execute().use { resp ->
+        return client.newCall(req).execute().use { resp ->
             val json = JSONObject(resp.body?.string() ?: "{}")
             if (!json.optBoolean("ok", false)) {
                 throw RuntimeException(json.optString("description", "Telegram sendAudio error"))
