@@ -10,11 +10,15 @@ android {
     defaultConfig {
         val auddEnv = (System.getenv("AUDD_DEFAULT_TOKEN") ?: "").replace("\"", "")
         buildConfigField("String", "AUDD_DEFAULT_TOKEN", "\"$auddEnv\"")
+        val cobaltUrlEnv = (System.getenv("COBALT_API_URL") ?: "").replace("\"", "")
+        buildConfigField("String", "COBALT_API_URL", "\"$cobaltUrlEnv\"")
+        val cobaltKeyEnv = (System.getenv("COBALT_API_KEY") ?: "").replace("\"", "")
+        buildConfigField("String", "COBALT_API_KEY", "\"$cobaltKeyEnv\"")
         applicationId = "com.personal.tiktokmp3bot"
         minSdk = 26
         targetSdk = 35
-        versionCode = 12
-        versionName = "1.5.0"
+        versionCode = 13
+        versionName = "1.6.0"
     }
 
     buildTypes {

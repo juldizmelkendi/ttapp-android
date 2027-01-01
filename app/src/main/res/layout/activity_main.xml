@@ -945,7 +945,7 @@
                                 android:layout_width="wrap_content"
                                 android:layout_height="wrap_content"
                                 android:layout_marginTop="2dp"
-                                android:text="Zaycev / Musify / Hitmo → на ПК для офлайна"
+                                android:text="Zaycev / SoundCloud / YouTube (Cobalt) → MP3"
                                 android:textColor="@color/text_secondary"
                                 android:textSize="12sp" />
                         </LinearLayout>
@@ -1007,7 +1007,7 @@
                         android:layout_height="46dp"
                         android:layout_marginTop="8dp"
                         android:background="@drawable/bg_input"
-                        android:hint="Cobalt API URL (YouTube-фallback, необязательно)"
+                        android:hint="Cobalt API URL (или в GitHub Secrets: COBALT_API_URL)"
                         android:inputType="textUri"
                         android:paddingStart="14dp"
                         android:paddingEnd="14dp"
@@ -1022,7 +1022,7 @@
                         android:layout_height="46dp"
                         android:layout_marginTop="8dp"
                         android:background="@drawable/bg_input"
-                        android:hint="Cobalt API ключ (необязательно)"
+                        android:hint="Cobalt API ключ (или в GitHub Secrets: COBALT_API_KEY)"
                         android:inputType="textPassword"
                         android:paddingStart="14dp"
                         android:paddingEnd="14dp"
@@ -1042,6 +1042,88 @@
                         android:textAllCaps="false"
                         android:textColor="@color/text_primary"
                         android:textSize="14sp" />
+                </LinearLayout>
+
+                <!-- Card: Recording fallback -->
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginBottom="12dp"
+                    android:background="@drawable/bg_card"
+                    android:orientation="vertical"
+                    android:padding="16dp">
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="Запись звука (резерв)"
+                        android:textColor="@color/text_primary"
+                        android:textSize="14sp"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="4dp"
+                        android:text="Если полная версия не нашлась: запиши трек через микрофон (например, с колонки или другого телефона). Файл .m4a сохранится в памяти приложения, его можно отправить кнопкой «Поделиться»."
+                        android:textColor="@color/text_secondary"
+                        android:textSize="12sp" />
+
+                    <TextView
+                        android:id="@+id/recordStatusText"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="8dp"
+                        android:text="Запись не идёт"
+                        android:textColor="@color/text_secondary"
+                        android:textSize="12sp" />
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="44dp"
+                        android:layout_marginTop="10dp"
+                        android:orientation="horizontal">
+
+                        <androidx.appcompat.widget.AppCompatButton
+                            android:id="@+id/recordBtn"
+                            android:layout_width="0dp"
+                            android:layout_height="match_parent"
+                            android:layout_weight="1"
+                            android:background="@drawable/bg_btn_secondary"
+                            android:stateListAnimator="@null"
+                            android:text="● Записать"
+                            android:textAllCaps="false"
+                            android:textColor="@color/text_primary"
+                            android:textSize="13sp" />
+
+                        <androidx.appcompat.widget.AppCompatButton
+                            android:id="@+id/stopRecordBtn"
+                            android:layout_width="0dp"
+                            android:layout_height="match_parent"
+                            android:layout_marginStart="8dp"
+                            android:layout_weight="1"
+                            android:background="@drawable/bg_btn_secondary"
+                            android:enabled="false"
+                            android:stateListAnimator="@null"
+                            android:text="■ Стоп"
+                            android:textAllCaps="false"
+                            android:textColor="@color/text_primary"
+                            android:textSize="13sp" />
+
+                        <androidx.appcompat.widget.AppCompatButton
+                            android:id="@+id/shareRecordBtn"
+                            android:layout_width="0dp"
+                            android:layout_height="match_parent"
+                            android:layout_marginStart="8dp"
+                            android:layout_weight="1"
+                            android:background="@drawable/bg_btn_secondary"
+                            android:enabled="false"
+                            android:stateListAnimator="@null"
+                            android:text="Поделиться"
+                            android:textAllCaps="false"
+                            android:textColor="@color/text_primary"
+                            android:textSize="13sp" />
+                    </LinearLayout>
                 </LinearLayout>
 
                 <!-- Card: Background / Battery Optimization -->

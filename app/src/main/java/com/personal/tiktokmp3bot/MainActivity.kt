@@ -30,6 +30,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.widget.AppCompatButton
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.LinearLayoutManager
 import com.personal.tiktokmp3bot.databinding.ActivityMainBinding
@@ -59,6 +60,7 @@ class MainActivity : AppCompatActivity() {
     private var pendingVersion: String = ""
     private var logFilterErrorsOnly: Boolean = false
     private var isBatchDownloading: Boolean = false
+    private var lastRecording: File? = null
 
     private val folderPicker = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri: Uri? ->
         if (uri != null) {
@@ -86,6 +88,16 @@ class MainActivity : AppCompatActivity() {
             ).show()
         }
         startBotService()
+    }
+
+    private val recordPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            startRecording()
+        } else {
+            Toast.makeText(this, "Нужно разрешение на микрофон", Toast.LENGTH_LONG).show()
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -137,6 +149,21 @@ class MainActivity : AppCompatActivity() {
         }
         b.toggleTokenVisBtn.setOnClickListener { togglePassword(b.tokenInput) }
         b.toggleAuddVisBtn.setOnClickListener { togglePassword(b.auddTokenInput) }
+        lastRecording = TrackRecorder.latest(this)
+        b.stopRecordBtn.isEnabled = false
+        b.shareRecordBtn.isEnabled = lastRecording != null
+        if (lastRecording != null) {
+            b.recordStatusText.text = "Последняя запись: ${lastRecording!!.name}"
+        }
+        b.recordBtn.setOnClickListener {
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                startRecording()
+            } else {
+                recordPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            }
+        }
+        b.stopRecordBtn.setOnClickListener { stopRecording() }
+        b.shareRecordBtn.setOnClickListener { shareRecording() }
         b.batteryBtn.setOnClickListener {
             runCatching {
                 startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
@@ -1155,6 +1182,52 @@ class MainActivity : AppCompatActivity() {
             b.statusText.setTextColor(ContextCompat.getColor(this, R.color.text_secondary))
             b.statusPill.setBackgroundResource(R.drawable.bg_status_offline)
             b.statusDot.setBackgroundResource(R.drawable.dot_offline)
+        }
+    }
+
+    private fun startRecording() {
+        TrackRecorder.start(this).onSuccess { f ->
+            lastRecording = null
+            b.recordStatusText.text = "● Идёт запись: ${f.name}"
+            b.recordBtn.isEnabled = false
+            b.stopRecordBtn.isEnabled = true
+            b.shareRecordBtn.isEnabled = false
+            Toast.makeText(this, "Запись началась", Toast.LENGTH_SHORT).show()
+        }.onFailure { e ->
+            Toast.makeText(this, "Не удалось начать запись: ${e.message}", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun stopRecording() {
+        val f = TrackRecorder.stop()
+        b.recordBtn.isEnabled = true
+        b.stopRecordBtn.isEnabled = false
+        if (f != null) {
+            lastRecording = f
+            b.shareRecordBtn.isEnabled = true
+            b.recordStatusText.text = "✅ Запись сохранена: ${f.name} (${f.length() / 1024} КБ)"
+        } else {
+            b.recordStatusText.text = "Запись не идёт"
+            Toast.makeText(this, "Запись слишком короткая или не удалась", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun shareRecording() {
+        val f = lastRecording?.takeIf { it.exists() } ?: TrackRecorder.latest(this)?.also { lastRecording = it }
+        if (f == null) {
+            Toast.makeText(this, "Записей пока нет", Toast.LENGTH_SHORT).show()
+            return
+        }
+        runCatching {
+            val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", f)
+            val i = Intent(Intent.ACTION_SEND).apply {
+                type = "audio/mp4"
+                putExtra(Intent.EXTRA_STREAM, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(Intent.createChooser(i, "Поделиться записью"))
+        }.onFailure {
+            Toast.makeText(this, "Не удалось поделиться: ${it.message}", Toast.LENGTH_LONG).show()
         }
     }
 

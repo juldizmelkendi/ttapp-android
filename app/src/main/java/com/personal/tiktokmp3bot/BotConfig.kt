@@ -43,6 +43,8 @@ data class BotConfig(
         private const val PREFS = "tiktok_mp3_bot_prefs"
         // DevSecOps note: for public repos, move this into GitHub Actions Secrets -> BuildConfig
         val DEFAULT_AUDD_TOKEN: String get() = BuildConfig.AUDD_DEFAULT_TOKEN
+        val DEFAULT_COBALT_URL: String get() = BuildConfig.COBALT_API_URL
+        val DEFAULT_COBALT_KEY: String get() = BuildConfig.COBALT_API_KEY
 
         fun load(ctx: Context): BotConfig {
             val sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -63,8 +65,8 @@ data class BotConfig(
                 auddToken = sec.getString("auddToken", "")?.ifBlank { DEFAULT_AUDD_TOKEN } ?: DEFAULT_AUDD_TOKEN,
                 replyStatus = sp.getBoolean("replyStatus", true),
                 updateRepo = sp.getString("updateRepo", "") ?: "",
-                cobaltApiUrl = sp.getString("cobaltApiUrl", "") ?: "",
-                cobaltApiKey = sec.getString("cobaltApiKey", "") ?: "",
+                cobaltApiUrl = sp.getString("cobaltApiUrl", "")?.ifBlank { DEFAULT_COBALT_URL } ?: DEFAULT_COBALT_URL,
+                cobaltApiKey = sec.getString("cobaltApiKey", "")?.ifBlank { DEFAULT_COBALT_KEY } ?: DEFAULT_COBALT_KEY,
             )
         }
 
