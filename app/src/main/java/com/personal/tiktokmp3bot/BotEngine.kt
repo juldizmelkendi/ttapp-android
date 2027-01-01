@@ -10,6 +10,8 @@ import com.personal.tiktokmp3bot.core.common.ErrorCatalog
 import com.personal.tiktokmp3bot.core.common.Format
 import com.personal.tiktokmp3bot.core.common.ScanException
 import com.personal.tiktokmp3bot.telegram.api.TelegramApi
+import com.personal.tiktokmp3bot.ingest.resolver.TikTokCookieJar
+import com.personal.tiktokmp3bot.ingest.probe.VideoUrlProbe
 import com.personal.tiktokmp3bot.R
 import com.personal.tiktokmp3bot.BuildConfig
 
@@ -50,43 +52,8 @@ data class TrackRecognition(
 
 class BotEngine(private val ctx: Context) {
     companion object {
-        /** v1.4.6: общий in-memory CookieJar для TikTok web -> CDN (tt_chain_token, ttwid, msToken). */
-        private val cookieStore = java.util.concurrent.ConcurrentHashMap<String, okhttp3.Cookie>()
-
-        val sharedCookieJar: okhttp3.CookieJar = object : okhttp3.CookieJar {
-            override fun saveFromResponse(url: okhttp3.HttpUrl, cookies: List<okhttp3.Cookie>) {
-                for (c in cookies) {
-                    val key = "${c.domain}|${c.name}"
-                    if (c.expiresAt < System.currentTimeMillis()) {
-                        cookieStore.remove(key)
-                    } else {
-                        cookieStore[key] = c
-                    }
-                }
-            }
-
-            override fun loadForRequest(url: okhttp3.HttpUrl): List<okhttp3.Cookie> {
-                val now = System.currentTimeMillis()
-                val host = url.host.lowercase(Locale.US)
-                val isTikTokFamily = host.contains("tiktok") || host.contains("byteoversea") ||
-                    host.contains("ibyteimg") || host.contains("muscdn") || host.contains("ttwstatic")
-                val out = mutableListOf<okhttp3.Cookie>()
-                val it = cookieStore.entries.iterator()
-                while (it.hasNext()) {
-                    val (_, c) = it.next()
-                    if (c.expiresAt < now) { it.remove(); continue }
-                    val cDom = c.domain.lowercase(Locale.US).trimStart('.')
-                    val domMatch = c.matches(url) || (isTikTokFamily && cDom.contains("tiktok"))
-                    if (domMatch) out.add(c)
-                }
-                return out
-            }
-        }
-
-        fun cookieHeaderFor(url: String): String {
-            val httpUrl = runCatching { url.toHttpUrlOrNull() }.getOrNull() ?: return ""
-            return sharedCookieJar.loadForRequest(httpUrl).joinToString("; ") { "${it.name}=${it.value}" }
-        }
+        val sharedCookieJar: okhttp3.CookieJar get() = TikTokCookieJar.shared
+        fun cookieHeaderFor(url: String): String = TikTokCookieJar.cookieHeaderFor(url)
     }
 
     private val client = OkHttpClient.Builder()
@@ -1231,52 +1198,14 @@ class BotEngine(private val ctx: Context) {
         return item
     }
 
-    /** v1.4.2: ссылка на видео из tiktok-web (playAddr) почти всегда отдаёт 403 на CDN. Проверяем коротким Range-запросом. */
-    /** v1.4.5: проверка видео обычным GET (без Range — некоторые CDN режут Range) + причина для лога. */
-    private fun probeVideoDetail(url: String): Pair<Boolean, String> {
-        val host = runCatching { Uri.parse(url).host ?: "?" }.getOrDefault("?")
-        if (url.isBlank() || !url.startsWith("http")) return false to "$host: blank"
-        return runCatching {
-            val req = Request.Builder()
-                .url(url)
-                .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
-                .header("Accept", "*/*")
-                .apply { if (isTikTokCdnUrl(url)) header("Referer", "https://www.tiktok.com/") }
-                .get()
-                .build()
-            client.newCall(req).execute().use { resp ->
-                val code = resp.code
-                if (!resp.isSuccessful) return@runCatching false to "$host: HTTP $code"
-                val ct = resp.header("Content-Type") ?: ""
-                val head = ByteArray(8)
-                var off = 0
-                resp.body?.byteStream()?.use { ins ->
-                    while (off < 8) { val n = ins.read(head, off, 8 - off); if (n <= 0) break; off += n }
-                }
-                val mp4 = off >= 8 && String(head, 4, 4, Charsets.ISO_8859_1) == "ftyp"
-                val ok = mp4 || ct.startsWith("video/")
-                ok to "$host: HTTP $code ftyp=$mp4 ct=${ct.substringBefore(';')}"
-            }
-        }.getOrElse { false to "$host: ${it.javaClass.simpleName}" }
-    }
+    private fun probeVideoDetail(url: String): Pair<Boolean, String> =
+        VideoUrlProbe.probeVideoDetail(client, url)
 
-    fun isVideoUrlPlayable(url: String): Boolean = probeVideoDetail(url).first
+    fun isVideoUrlPlayable(url: String): Boolean = VideoUrlProbe.isVideoUrlPlayable(client, url)
 
-    /** v1.4.3: Referer TikTok нужен только CDN TikTok; ссылкам tikwm он мешает и может давать 403. */
-    private fun isTikTokCdnUrl(url: String): Boolean {
-        val host = runCatching { Uri.parse(url).host?.lowercase() ?: "" }.getOrDefault("")
-        return host.contains("tiktok") || host.contains("tiktokcdn") || host.contains("byteoversea") || host.contains("ibyteimg")
-    }
+    private fun isTikTokCdnUrl(url: String): Boolean = VideoUrlProbe.isTikTokCdnUrl(url)
 
-    /** v1.4.4: все кандидаты на видео из ответа источника (playCandidates + play/wmplay), без дублей. */
-    private fun videoCandidatesFrom(data: JSONObject): List<String> {
-        val out = mutableListOf<String>()
-        val arr = data.optJSONArray("playCandidates")
-        if (arr != null) for (i in 0 until arr.length()) out.add(arr.optString(i))
-        out.add(data.optString("play"))
-        out.add(data.optString("wmplay"))
-        return out.map { it.trim() }.filter { it.startsWith("http") }.distinct()
-    }
+    private fun videoCandidatesFrom(data: JSONObject): List<String> = VideoUrlProbe.videoCandidatesFrom(data)
 
     fun refreshStreamUrls(item: QueueItem): QueueItem {
         val data = fetchTikTokAudio(item.tiktokUrl, item.jobId, BotConfig.load(ctx))
