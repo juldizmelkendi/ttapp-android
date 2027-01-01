@@ -53,6 +53,10 @@ data class QueueItem(
     val musicOriginal: Boolean = false,
     // v1.3 per-source full-track status: "zaycev:absent;soundcloud:ok;..."
     val fullTrackAttempts: String = "",
+    // v1.9.0: текст, распознанный на кадрах видео (подсказка для поиска)
+    val videoTextHint: String = "",
+    // v1.9.0: фидбэк пользователя по распознаванию: 0=нет, 1=верно, -1=неверно
+    val recognitionFeedback: Int = 0,
 ) {
     fun toJson(): JSONObject = JSONObject()
         .put("id", id)
@@ -90,6 +94,8 @@ data class QueueItem(
         .put("recognized", recognized)
         .put("musicOriginal", musicOriginal)
         .put("fullTrackAttempts", fullTrackAttempts)
+        .put("videoTextHint", videoTextHint)
+        .put("recognitionFeedback", recognitionFeedback)
 
     companion object {
         fun fromJson(o: JSONObject): QueueItem {
@@ -132,6 +138,8 @@ data class QueueItem(
                 recognized = o.optBoolean("recognized", false),
                 musicOriginal = o.optBoolean("musicOriginal", false),
                 fullTrackAttempts = o.optString("fullTrackAttempts", ""),
+                videoTextHint = o.optString("videoTextHint", ""),
+                recognitionFeedback = o.optInt("recognitionFeedback", 0),
             )
         }
     }

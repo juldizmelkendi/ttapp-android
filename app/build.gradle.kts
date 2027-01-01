@@ -17,8 +17,8 @@ android {
         applicationId = "com.personal.tiktokmp3bot"
         minSdk = 26
         targetSdk = 35
-        versionCode = 15
-        versionName = "1.7.1"
+        versionCode = 17
+        versionName = "1.9.0"
     }
 
     buildTypes {
@@ -51,4 +51,6 @@ dependencies {
     implementation("androidx.security:security-crypto:1.1.0-alpha06")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    implementation("com.google.mlkit:text-recognition:16.0.1")
+    implementation("com.google.android.gms:play-services-tasks:18.2.0")
 }

@@ -20,6 +20,8 @@ data class BotConfig(
     // v1.3: optional self-hosted cobalt instance (YouTube -> MP3 for full tracks)
     val cobaltApiUrl: String = "",
     val cobaltApiKey: String = "",
+    // v1.9.0: optional self-hosted Invidious instance (YouTube search/streams)
+    val invidiousApiUrl: String = "",
 ) {
     fun isAllowed(chatId: String, userId: String, username: String): Boolean {
         if (accessMode == AccessMode.ALL) return true
@@ -67,6 +69,7 @@ data class BotConfig(
                 updateRepo = sp.getString("updateRepo", "") ?: "",
                 cobaltApiUrl = sp.getString("cobaltApiUrl", "")?.ifBlank { DEFAULT_COBALT_URL } ?: DEFAULT_COBALT_URL,
                 cobaltApiKey = sec.getString("cobaltApiKey", "")?.ifBlank { DEFAULT_COBALT_KEY } ?: DEFAULT_COBALT_KEY,
+                invidiousApiUrl = sp.getString("invidiousApiUrl", "") ?: "",
             )
         }
 
@@ -88,6 +91,7 @@ data class BotConfig(
                 .putBoolean("replyStatus", cfg.replyStatus)
                 .putString("updateRepo", cfg.updateRepo.trim())
                 .putString("cobaltApiUrl", cfg.cobaltApiUrl.trim())
+                .putString("invidiousApiUrl", cfg.invidiousApiUrl.trim())
                 .apply()
         }
     }
