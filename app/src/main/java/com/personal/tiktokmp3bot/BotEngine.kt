@@ -7,6 +7,7 @@ import com.personal.tiktokmp3bot.service.*
 import com.personal.tiktokmp3bot.ui.*
 import com.personal.tiktokmp3bot.recognize.RecognitionMatching
 import com.personal.tiktokmp3bot.core.common.ErrorCatalog
+import com.personal.tiktokmp3bot.core.common.Format
 import com.personal.tiktokmp3bot.core.common.ScanException
 import com.personal.tiktokmp3bot.telegram.api.TelegramApi
 import com.personal.tiktokmp3bot.R
@@ -401,10 +402,7 @@ class BotEngine(private val ctx: Context) {
         }.getOrDefault(0)
     }
 
-    private fun fmtDur(sec: Int): String {
-        if (sec <= 0) return ""
-        return "%d:%02d".format(sec / 60, sec % 60)
-    }
+    private fun fmtDur(sec: Int): String = Format.fmtDur(sec)
 
     private fun saveFileCopyToFolder(treeUriStr: String, fileName: String, audioFile: File, jobId: String): String {
         if (treeUriStr.isBlank()) return ""
