@@ -1018,6 +1018,8 @@ class MainActivity : AppCompatActivity() {
         b.recognizeCheck.isChecked = cfg.recognizeTracks
         b.fullTrackCheck.isChecked = cfg.findFullTrack
         b.auddTokenInput.setText(cfg.auddToken)
+        b.cobaltUrlInput.setText(cfg.cobaltApiUrl)
+        b.cobaltKeyInput.setText(cfg.cobaltApiKey)
         b.accessListInput.setText(cfg.accessList)
         b.updateRepoInput.setText(cfg.updateRepo)
         when (cfg.accessMode) {
@@ -1049,6 +1051,8 @@ class MainActivity : AppCompatActivity() {
                 auddToken = b.auddTokenInput.text.toString(),
                 replyStatus = true,
                 updateRepo = b.updateRepoInput.text.toString(),
+                cobaltApiUrl = b.cobaltUrlInput.text.toString(),
+                cobaltApiKey = b.cobaltKeyInput.text.toString(),
             )
         )
     }
