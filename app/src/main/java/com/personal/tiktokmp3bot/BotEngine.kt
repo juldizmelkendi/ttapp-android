@@ -901,11 +901,17 @@ class BotEngine(private val ctx: Context) {
         val data = fetchTikTokAudio(url, jobId, cfg)
         val musicInfo = data.optJSONObject("music_info")
         val audioUrl = data.optString("music").ifBlank { musicInfo?.optString("play") ?: "" }
-        // v1.4.4: все кандидаты (прямые CDN из bitrateInfo первыми), выбираем первый играбельный на устройстве
+        // v1.4.5: пробуем кандидатов обычным GET, логируем причину по каждому (диагностика)
         val videoCands = videoCandidatesFrom(data)
-        val playableVideo = videoCands.firstOrNull { isVideoUrlPlayable(it) }
+        var playableVideo: String? = null
+        val probeDetails = mutableListOf<String>()
+        for (c in videoCands) {
+            val (ok, detail) = probeVideoDetail(c)
+            if (probeDetails.size < 4) probeDetails.add(detail)
+            if (ok) { playableVideo = c; break }
+        }
         if (videoCands.isNotEmpty()) {
-            BotState.log("[#$jobId] Видео-кандидатов: ${videoCands.size}; играбельная: " + (playableVideo?.let { runCatching { Uri.parse(it).host }.getOrNull() } ?: "нет"))
+            BotState.log("[#$jobId] Видео-кандидатов: ${videoCands.size}; играбельная: " + (playableVideo?.let { runCatching { Uri.parse(it).host }.getOrNull() } ?: "нет") + "; пробы: " + probeDetails.joinToString(" | "))
         }
         val videoUrl = playableVideo ?: ""
         val coverUrl = musicInfo?.optString("cover")?.ifBlank { null }
@@ -972,31 +978,35 @@ class BotEngine(private val ctx: Context) {
     }
 
     /** v1.4.2: ссылка на видео из tiktok-web (playAddr) почти всегда отдаёт 403 на CDN. Проверяем коротким Range-запросом. */
-    fun isVideoUrlPlayable(url: String): Boolean {
-        if (url.isBlank() || !url.startsWith("http")) return false
+    /** v1.4.5: проверка видео обычным GET (без Range — некоторые CDN режут Range) + причина для лога. */
+    private fun probeVideoDetail(url: String): Pair<Boolean, String> {
+        val host = runCatching { Uri.parse(url).host ?: "?" }.getOrDefault("?")
+        if (url.isBlank() || !url.startsWith("http")) return false to "$host: blank"
         return runCatching {
             val req = Request.Builder()
                 .url(url)
                 .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
-                .header("Range", "bytes=0-2047")
+                .header("Accept", "*/*")
                 .apply { if (isTikTokCdnUrl(url)) header("Referer", "https://www.tiktok.com/") }
                 .get()
                 .build()
             client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return@runCatching false
+                val code = resp.code
+                if (!resp.isSuccessful) return@runCatching false to "$host: HTTP $code"
                 val ct = resp.header("Content-Type") ?: ""
-                // читаем только первые байты: CDN может проигнорировать Range и отдать весь файл
                 val head = ByteArray(8)
                 var off = 0
                 resp.body?.byteStream()?.use { ins ->
                     while (off < 8) { val n = ins.read(head, off, 8 - off); if (n <= 0) break; off += n }
                 }
-                if (off < 8) return@runCatching ct.startsWith("video/")
-                val mp4 = String(head, 4, 4, Charsets.ISO_8859_1) == "ftyp"
-                ct.startsWith("video/") || mp4
+                val mp4 = off >= 8 && String(head, 4, 4, Charsets.ISO_8859_1) == "ftyp"
+                val ok = ct.startsWith("video/") || mp4
+                ok to "$host: HTTP $code ftyp=$mp4 ct=${ct.substringBefore(';')}"
             }
-        }.getOrDefault(false)
+        }.getOrElse { false to "$host: ${it.javaClass.simpleName}" }
     }
+
+    fun isVideoUrlPlayable(url: String): Boolean = probeVideoDetail(url).first
 
     /** v1.4.3: Referer TikTok нужен только CDN TikTok; ссылкам tikwm он мешает и может давать 403. */
     private fun isTikTokCdnUrl(url: String): Boolean {
