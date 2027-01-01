@@ -6,6 +6,8 @@ import com.personal.tiktokmp3bot.sync.*
 import com.personal.tiktokmp3bot.service.*
 import com.personal.tiktokmp3bot.ui.*
 import com.personal.tiktokmp3bot.recognize.RecognitionMatching
+import com.personal.tiktokmp3bot.core.common.ErrorCatalog
+import com.personal.tiktokmp3bot.core.common.ScanException
 import com.personal.tiktokmp3bot.R
 import com.personal.tiktokmp3bot.BuildConfig
 
@@ -43,8 +45,6 @@ data class TrackRecognition(
     val spotifyUrl: String = "",
     val coverUrl: String = "",
 )
-
-class ScanException(message: String, val human: String) : RuntimeException(message)
 
 class BotEngine(private val ctx: Context) {
     companion object {
@@ -183,31 +183,9 @@ class BotEngine(private val ctx: Context) {
 
     fun makeJobId(): String = UUID.randomUUID().toString().replace("-", "").take(4).uppercase(Locale.US)
 
-    fun humanizeError(err: Throwable): String {
-        if (err is ScanException) return err.human
-        return humanFromRaw((err.message ?: "").lowercase(Locale.US))
-    }
+    fun humanizeError(err: Throwable): String = ErrorCatalog.humanizeError(err)
 
-    fun humanFromRaw(rawLower: String): String {
-        val raw = rawLower.lowercase(Locale.US)
-        return when {
-            listOf("cloudflare", "captcha", "403", "html", "блокир").any { raw.contains(it) } ->
-                "Сервис TikTok временно блокирует запросы с этого подключения. Попробуй через минуту или переключись на Wi-Fi."
-            listOf("cross_border", "10231").any { raw.contains(it) } ->
-                "TikTok закрыл этот ролик для нашего региона."
-            listOf("limit", "1 request", "429", "too many", "rate", "перегруж").any { raw.contains(it) } ->
-                "Сервис временно перегружен из-за очереди ссылок. Попробуй через пару секунд."
-            listOf("private", "unavailable", "not available", "deleted", "404", "удал").any { raw.contains(it) } ->
-                "Это видео удалено, скрыто или закрыто настройками приватности."
-            listOf("geo", "country", "region", "регион").any { raw.contains(it) } ->
-                "Ролик недоступен в этом регионе."
-            listOf("timeout", "connection", "unknownhost", "ssl", "связ", "сет").any { raw.contains(it) } ->
-                "Пропала связь или сайт отвечает слишком долго. Проверь интернет и попробуй ещё раз."
-            listOf("too big", "413").any { raw.contains(it) } ->
-                "Файл получился слишком большим для отправки в Telegram (лимит 50 МБ)."
-            else -> "Не получилось достать музыку из этого ролика. Попробуй прислать ссылку ещё раз."
-        }
-    }
+    fun humanFromRaw(rawLower: String): String = ErrorCatalog.humanFromRaw(rawLower)
 
     fun tgPost(token: String, method: String, body: JSONObject): JSONObject {
         val req = Request.Builder()
