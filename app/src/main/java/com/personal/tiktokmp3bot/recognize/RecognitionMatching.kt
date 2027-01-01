@@ -30,13 +30,18 @@ object RecognitionMatching {
         val t = title.lowercase(Locale.US).trim()
         if (t.isBlank()) return false
         val phrases = listOf(
-            "original sound", "original audio", "оригинальный звук", "оригінальний аудіозапис",
-            "оригінальний звук", "оригинални звук", "оригиналан звук", "оригінални звучни запис",
-            "son original", "sonido original", "originalton", "suono originale", "som original",
-            "dźwięk oryginalny", "orijinal ses", "özgün ses", "originalni zvuk", "originaalne heli",
-            "originaalne audio", "originali suono"
+            "original sound", "original audio", "оригинальный звук", "оригинальное аудио",
+            "оригінальний аудіозапис", "оригінальний звук", "оригинални звук", "оригиналан звук",
+            "оригинални звучни запис", "son original", "sonido original", "originalton",
+            "suono originale", "som original", "dźwięk oryginalny", "orijinal ses", "özgün ses",
+            "originalni zvuk", "originaalne heli", "originaalne audio", "origineel geluid",
+            "původní zvuk", "pôvodný zvuk", "sunet original", "eredeti hang", "originalljud",
+            "original lyd", "alkuperäinen ääni", "αρχικός ήχος"
         )
-        return phrases.any { t.contains(it) }
+        // v1.9.4: целые слова, чтобы «son original» не срабатывал на «Ma Chanson Originale»
+        return phrases.any { p ->
+            Regex("(?<!\\p{L})" + Regex.escape(p) + "(?!\\p{L})").containsMatchIn(t)
+        }
     }
 
     fun isLikelyGenericMatch(artist: String, title: String): Boolean {

@@ -896,7 +896,8 @@ class BotEngine(private val ctx: Context) {
                         shazamRec != null && !shazamLooksGeneric &&
                             (auddRec == null || auddRec.title.isBlank() || auddLooksGeneric || titlesMatch(shazamRec.title, auddRec.title)) -> shazamRec
                         auddRec != null && !auddLooksGeneric -> auddRec
-                        else -> shazamRec ?: auddRec
+                        // v1.9.4: generic-тег (white noise и т.п.) не принимаем как распознанный трек
+                        else -> null
                     }
 
                     if (shazamRec != null && auddRec != null &&
