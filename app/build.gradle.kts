@@ -53,4 +53,5 @@ dependencies {
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("com.google.mlkit:text-recognition:16.0.1")
     implementation("com.google.android.gms:play-services-tasks:18.2.0")
+    testImplementation("junit:junit:4.13.2")
 }
