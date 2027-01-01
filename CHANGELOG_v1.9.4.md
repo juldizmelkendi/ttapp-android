@@ -7,4 +7,8 @@
 - **Выбор результата**: при обработке очереди generic-тег (`white noise` и т.п.) больше не может победить, если второй движок ничего не нашёл.
 - **Сканирование**: если Shazam не нашёл трек, принимается подтверждённый AudD (раньше AudD использовался только как проверка Shazam). Убрано условие `ShazamNative.isAvailable()` вокруг всего блока — AudD работает и без нативной библиотеки.
 - **Диагностика**: в лог пишется причина отказа («Shazam/AudD: совпадений нет», «Shazam … не совпал с TikTok …», «Shazam и AudD не совпали …») вместо молчаливого пропуска.
-- **Тесты**: добавлены проверки `isOriginalSoundTitle` в `RecognitionMatchingTest`.
+- **Тесты**: добавлены проверки `isOriginalSoundTitle` в `RecognitionMatchingTest` и `RecognitionSelectorTest`.
+- **Альманах §15**: выбор результата Shazam/AudD вынесен в чистой модуль `recognize/RecognitionSelector.kt`; сканирование и очередь используют одну логику. `sendAudioFile` вынесен из `BotEngine` в `telegram/api/TelegramApi.kt`.
+- **F3**: пауза retry в `fetchTikwmHost` идёт через `TikTokRateLimiter.backoff` (инъектируемый sleep); `Thread.sleep` в `BotEngine` больше нет.
+- **F12**: `signingConfigs.release` из env (`RELEASE_KEYSTORE_PATH`, `RELEASE_KEYSTORE_PASSWORD`, `RELEASE_KEY_ALIAS`, `RELEASE_KEY_PASSWORD`). CI собирает `assembleRelease` (проверка R8) и публикует подписанный APK, если задан секрет `RELEASE_KEYSTORE_BASE64`; иначе — debug APK.
+- **F15**: `androidx.security:security-crypto` обновлён с `1.1.0-alpha06` до стабильной `1.1.0`.

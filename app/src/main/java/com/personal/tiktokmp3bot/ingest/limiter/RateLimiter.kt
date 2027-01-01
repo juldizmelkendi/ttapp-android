@@ -53,6 +53,11 @@ class TikTokRateLimiter(
 
     fun cooldownLeftSec(): Long = ((tikwmCooldownUntilMs.get() - clockMs()) / 1000L).coerceAtLeast(0L)
 
+    /** v1.9.4: пауза перед повтором запроса (F3: весь сон идёт через инъектируемый sleepFn). */
+    fun backoff(ms: Long) {
+        if (ms > 0) sleepFn(ms)
+    }
+
     companion object {
         const val TIKTOK_BASE_INTERVAL_MS = 1_500L
         const val TIKTOK_JITTER_MS = 1_000
