@@ -1,9 +1,0 @@
-<?xml version="1.0" encoding="UTF-8"?>
-<testsuite name="com.personal.tiktokmp3bot.recognize.DurationLookupTest" tests="3" skipped="0" failures="0" errors="0" timestamp="2027-01-02T06:50:22" hostname="2i6afnyr3n" time="0.015">
-  <properties/>
-  <testcase name="tiktokAudioSkips" classname="com.personal.tiktokmp3bot.recognize.DurationLookupTest" time="0.002"/>
-  <testcase name="returnsDuration" classname="com.personal.tiktokmp3bot.recognize.DurationLookupTest" time="0.008"/>
-  <testcase name="emptyResults" classname="com.personal.tiktokmp3bot.recognize.DurationLookupTest" time="0.005"/>
-  <system-out><![CDATA[]]></system-out>
-  <system-err><![CDATA[]]></system-err>
-</testsuite>
