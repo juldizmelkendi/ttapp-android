@@ -1,5 +1,7 @@
 package com.personal.tiktokmp3bot.telegram.render
 
+import com.personal.tiktokmp3bot.queue.ItemState
+
 /**
  * v1.9.2: чистый форматтер экранов статуса и ошибок Telegram (альманах §15, telegram/render).
  * Вынесен из BotEngine. Поведение 1:1.
@@ -57,25 +59,46 @@ object StatusTextBuilder {
         val artist: String,
         val title: String,
         val durationSec: Int,
+        // v1.9.7: богатое состояние пункта (§19.3); ошибка всегда показывается как ❌
+        val state: ItemState = ItemState.QUEUED,
     )
+
+    /** v1.9.7: одна строка пункта — сводка (эмодзи) или раскрытый список (эмодзи + стадия). */
+    private fun queueRowLine(idx: Int, it: QueuePreviewRow, withStateLabel: Boolean): String {
+        val state = if (it.isError) ItemState.FAILED else it.state
+        val short = it.tiktokUrl.take(40) + if (it.tiktokUrl.length > 40) "…" else ""
+        val body = if (it.isError || (it.artist.isBlank() && it.title.isBlank())) {
+            // v1.9.5: ссылка принята, превью ещё не готово
+            short
+        } else {
+            val d = if (it.durationSec > 0) " (${it.durationSec / 60}:%02d)".format(it.durationSec % 60) else ""
+            "${it.artist} — ${it.title}$d"
+        }
+        val head = if (withStateLabel) "${state.emoji} ${state.label}" else state.emoji
+        return "${idx + 1}. $head $body"
+    }
 
     fun buildQueueSummaryText(rows: List<QueuePreviewRow>, totalCount: Int, errorCount: Int): String {
         if (totalCount == 0) return "📭 Очередь пуста. Пришли новые ссылки TikTok!"
-        val preview = rows.take(5).mapIndexed { idx, it ->
-            if (it.isError) {
-                val short = it.tiktokUrl.take(40) + if (it.tiktokUrl.length > 40) "…" else ""
-                "${idx + 1}. ❌ $short"
-            } else if (it.artist.isBlank() && it.title.isBlank()) {
-                // v1.9.5: ссылка принята, превью ещё не готово
-                val short = it.tiktokUrl.take(40) + if (it.tiktokUrl.length > 40) "…" else ""
-                "${idx + 1}. 🔗 $short"
-            } else {
-                val d = if (it.durationSec > 0) " (${it.durationSec / 60}:%02d)".format(it.durationSec % 60) else ""
-                "${idx + 1}. ${it.artist} — ${it.title}$d"
-            }
-        }.joinToString("\n")
+        val preview = rows.take(5).mapIndexed { idx, it -> queueRowLine(idx, it, withStateLabel = false) }
+            .joinToString("\n")
         val more = if (totalCount > 5) "\n…и ещё ${totalCount - 5}" else ""
         val errLine = if (errorCount > 0) "\n⚠️ Ошибок: $errorCount" else ""
         return "📥 В очереди треков: $totalCount$errLine\n\n$preview$more\n\nНажми кнопку ниже или открой вкладку «Очередь» в приложении:"
+    }
+
+    /** v1.9.7: раскрытый список очереди с per-item статусами (§19.9). */
+    fun buildQueueDetailsText(
+        rows: List<QueuePreviewRow>,
+        totalCount: Int,
+        errorCount: Int,
+        maxShown: Int = 20,
+    ): String {
+        if (totalCount == 0) return "📭 Очередь пуста. Пришли новые ссылки TikTok!"
+        val lines = rows.take(maxShown).mapIndexed { idx, it -> queueRowLine(idx, it, withStateLabel = true) }
+            .joinToString("\n")
+        val more = if (totalCount > maxShown) "\n…и ещё ${totalCount - maxShown}" else ""
+        val errLine = if (errorCount > 0) "\n⚠️ Ошибок: $errorCount" else ""
+        return "📋 Очередь: $totalCount$errLine\n\n$lines$more"
     }
 }
