@@ -38,6 +38,8 @@ object ButtonsBuilder {
             .put(JSONObject().put("text", "▶️ Скачать все MP3 ($count)").put("callback_data", "q:all"))
         val row2 = JSONArray()
             .put(JSONObject().put("text", "🎵 Только последний").put("callback_data", "q:last"))
+            // v1.9.7: раскрываемый список с per-item статусами (§19.9)
+            .put(JSONObject().put("text", "📋 Подробнее").put("callback_data", "q:more"))
             .put(JSONObject().put("text", "🗑 Очистить").put("callback_data", "q:clear"))
         val rows = JSONArray().put(row1).put(row2)
         if (errorCount > 0) {
@@ -48,6 +50,26 @@ object ButtonsBuilder {
         val row3 = JSONArray()
             .put(JSONObject().put("text", "⬅️ Меню").put("callback_data", "m:menu"))
         rows.put(row3)
+        return JSONObject().put("inline_keyboard", rows)
+    }
+
+    /** v1.9.7: клавиатура раскрытой очереди (§19.9) — свернуть обратно в сводку. */
+    fun buildQueueDetailsKeyboard(count: Int, errorCount: Int = 0): JSONObject {
+        val row1 = JSONArray()
+            .put(JSONObject().put("text", "▶️ Скачать все MP3 ($count)").put("callback_data", "q:all"))
+        val row2 = JSONArray()
+            .put(JSONObject().put("text", "🎵 Только последний").put("callback_data", "q:last"))
+            .put(JSONObject().put("text", "🗑 Очистить").put("callback_data", "q:clear"))
+        val rows = JSONArray().put(row1).put(row2)
+        if (errorCount > 0) {
+            val rowErr = JSONArray()
+                .put(JSONObject().put("text", "⚠️ Ошибки ($errorCount)").put("callback_data", "m:errors"))
+            rows.put(rowErr)
+        }
+        val rowLast = JSONArray()
+            .put(JSONObject().put("text", "◀️ Свернуть").put("callback_data", "m:queue"))
+            .put(JSONObject().put("text", "⬅️ Меню").put("callback_data", "m:menu"))
+        rows.put(rowLast)
         return JSONObject().put("inline_keyboard", rows)
     }
 

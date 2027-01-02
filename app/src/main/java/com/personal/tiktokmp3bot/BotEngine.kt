@@ -20,6 +20,8 @@ import com.personal.tiktokmp3bot.core.common.Format
 import com.personal.tiktokmp3bot.core.common.ScanException
 import com.personal.tiktokmp3bot.telegram.api.TelegramApi
 import com.personal.tiktokmp3bot.telegram.action.ItemStatusReporter
+import com.personal.tiktokmp3bot.queue.ItemState
+import com.personal.tiktokmp3bot.queue.StateMachine
 import com.personal.tiktokmp3bot.telegram.action.TypingHeartbeat
 import com.personal.tiktokmp3bot.telegram.incoming.MessageCleanup
 import com.personal.tiktokmp3bot.telegram.render.ButtonsBuilder
@@ -498,7 +500,10 @@ class BotEngine(private val ctx: Context) {
     private fun buildQueueKeyboard(count: Int, errorCount: Int = 0): JSONObject =
         ButtonsBuilder.buildQueueKeyboard(count, errorCount)
 
-    private fun sendOrUpdateQueueSummary(cfg: BotConfig, chatId: String, replyToMsgId: Long, editMessageId: Long = 0L) {
+    private fun buildQueueDetailsKeyboard(count: Int, errorCount: Int = 0): JSONObject =
+        ButtonsBuilder.buildQueueDetailsKeyboard(count, errorCount)
+
+    private fun sendOrUpdateQueueSummary(cfg: BotConfig, chatId: String, replyToMsgId: Long, editMessageId: Long = 0L, expanded: Boolean = false) {
         val pending = QueueStore.pendingForChat(chatId)
         if (pending.isEmpty()) {
             val emptyText = StatusTextBuilder.buildQueueSummaryText(emptyList(), 0, 0)
@@ -509,17 +514,23 @@ class BotEngine(private val ctx: Context) {
             return
         }
         val errorCount = pending.count { it.status == QueueStatus.ERROR }
-        val previewRows = pending.take(5).map {
+        // v1.9.7: сводка top-5 или раскрытый список с богатыми состояниями (§19.9)
+        val previewRows = pending.take(if (expanded) 25 else 5).map {
             StatusTextBuilder.QueuePreviewRow(
                 isError = it.status == QueueStatus.ERROR,
                 tiktokUrl = it.tiktokUrl,
                 artist = it.artist,
                 title = it.title,
                 durationSec = it.durationSec,
+                state = ItemState.of(it.itemState, it.status),
             )
         }
-        val text = StatusTextBuilder.buildQueueSummaryText(previewRows, pending.size, errorCount)
-        val kb = buildQueueKeyboard(pending.size, errorCount)
+        val text = if (expanded) {
+            StatusTextBuilder.buildQueueDetailsText(previewRows, pending.size, errorCount)
+        } else {
+            StatusTextBuilder.buildQueueSummaryText(previewRows, pending.size, errorCount)
+        }
+        val kb = if (expanded) buildQueueDetailsKeyboard(pending.size, errorCount) else buildQueueKeyboard(pending.size, errorCount)
 
         val oldId = editMessageId.takeIf { it > 0L } ?: summaryPrefs.getLong(chatId, 0L)
         if (oldId > 0L) {
@@ -864,24 +875,40 @@ class BotEngine(private val ctx: Context) {
                 canStatus -> tgEditStatus(cfg, item.chatId, statusMsgId, text)
             }
         }
-        QueueStore.update(ctx, item.id) { it.copy(status = QueueStatus.WORKING, errorNote = "") }
+        val needsHydrate = item.needsScan || (item.audioUrl.isBlank() && item.title.isBlank())
+        QueueStore.update(ctx, item.id) {
+            it.copy(status = QueueStatus.WORKING, itemState = ItemState.QUEUED.name, errorNote = "")
+        }
+        var stage = ItemState.QUEUED
+        // v1.9.7: стадия пункта в богатом состоянии (§19.3); переход проверяет StateMachine
+        fun setStage(state: ItemState, text: String) {
+            if (StateMachine.canTransition(stage, state)) {
+                stage = state
+                QueueStore.update(ctx, item.id) { it.copy(itemState = state.name) }
+            }
+            setStatus(text)
+        }
         BotState.setActivity("Скачиваю звук (#$jobId)...")
-        setStatus("⬇️ Скачиваю звук (#$jobId)…")
+        if (needsHydrate) {
+            setStage(ItemState.RESOLVING, "🔗 Читаю данные ролика (#$jobId)…")
+        } else {
+            setStage(ItemState.FETCHING, "⬇️ Скачиваю звук (#$jobId)…")
+        }
         if (sendToTelegram) tgTyping(cfg, item.chatId)
         var ok = false
 
         try {
             // v1.9.5: пункт принят без сети — получаем превью и распознавание здесь (F5)
-            val scannedItem = if (item.needsScan || (item.audioUrl.isBlank() && item.title.isBlank())) {
-                setStatus("🔍 Читаю данные ролика (#$jobId)…")
-                hydrateItem(item) { progress -> setStatus(progress) }
+            val scannedItem = if (needsHydrate) {
+                setStage(ItemState.RESOLVING, "🔍 Читаю данные ролика (#$jobId)…")
+                hydrateItem(item) { progress -> setStage(ItemState.RESOLVING, progress) }
             } else {
                 item
             }
             // v1.5.0: обновляем ссылку по последнему обновлению, а не по времени добавления
             val lastRefresh = maxOf(scannedItem.updatedAtMs, scannedItem.addedAtMs)
             val fresh = if (scannedItem.audioUrl.isBlank() || System.currentTimeMillis() - lastRefresh > 15 * 60_000L) {
-                setStatus("🔄 Обновляю ссылку (#$jobId)…")
+                setStage(ItemState.RESOLVING, "🔄 Обновляю ссылку (#$jobId)…")
                 refreshStreamUrls(scannedItem)
             } else {
                 scannedItem
@@ -912,7 +939,7 @@ class BotEngine(private val ctx: Context) {
 
                 if (cfg.recognizeTracks && !fresh.recognized) {
                     BotState.setActivity("Определяю трек (#$jobId)...")
-                    setStatus("🎧 Определяю трек (#$jobId)…")
+                    setStage(ItemState.RECOGNIZING, "🎧 Определяю трек (#$jobId)…")
                     // Multi-window sampling: start at 30% (hook/chorus), fallback to 0% (beginning)
                     val midSample = readSampleWindow(tmpAudioFile, 1_800_000, 0.30)
                     val headSample = readPrefixBytes(tmpAudioFile, 1_800_000)
@@ -998,7 +1025,7 @@ class BotEngine(private val ctx: Context) {
                         }
 
                         if (!tikTokHasFull) {
-                            setStatus("💿 Ищу полную версию (#$jobId)…")
+                            setStage(ItemState.FULLTRACK, "💿 Ищу полную версию (#$jobId)…")
                             val stage = fullTrackStage(cfg, item, artist, title, officialSec, jobId, fileName)
                             fullTrackNote = stage.note
                             fullTrackFile = stage.fullFile
@@ -1022,7 +1049,7 @@ class BotEngine(private val ctx: Context) {
                     }
                     markup = appendFeedbackRow(buildButtons(TrackRecognition(source = "scan", title = title, artist = artist, album = album, coverUrl = coverUrl)), item.id)
                     if (!tikTokHasFull) {
-                        setStatus("💿 Ищу полную версию (#$jobId)…")
+                        setStage(ItemState.FULLTRACK, "💿 Ищу полную версию (#$jobId)…")
                         val stage = fullTrackStage(cfg, item, artist, title, officialSec, jobId, fileName)
                         fullTrackNote = stage.note
                         fullTrackFile = stage.fullFile
@@ -1043,7 +1070,7 @@ class BotEngine(private val ctx: Context) {
                             fragmentNote = "⏱ Фрагмент TikTok (${fmtDur(fresh.durationSec)} из ${fmtDur(officialSec)})"
                             BotState.log("[#$jobId] $fragmentNote")
                         }
-                        setStatus("💿 Ищу полную версию (#$jobId)…")
+                        setStage(ItemState.FULLTRACK, "💿 Ищу полную версию (#$jobId)…")
                         val stage = fullTrackStage(cfg, item, artist, title, officialSec, jobId, fileName)
                         fullTrackNote = stage.note
                         fullTrackFile = stage.fullFile
@@ -1080,7 +1107,7 @@ class BotEngine(private val ctx: Context) {
                     }
 
                     BotState.setActivity("Отправляю MP3 (#$jobId)...")
-                    setStatus("📤 Отправляю ${if (usingFull) "полную версию" else "MP3"} (#$jobId)…")
+                    setStage(ItemState.SENDING, "📤 Отправляю ${if (usingFull) "полную версию" else "MP3"} (#$jobId)…")
                     tgTyping(cfg, fresh.chatId, "upload_document")
                     sentMsgId = tgSendAudioFile(
                         token = cfg.botToken,
@@ -1113,6 +1140,7 @@ class BotEngine(private val ctx: Context) {
                     fileUri = if (savedFileUri.isNotBlank()) savedFileUri else it.fileUri,
                     sentMessageId = if (sentMsgId > 0L) sentMsgId else it.sentMessageId,
                     status = QueueStatus.DONE,
+                    itemState = ItemState.DONE.name,
                     errorNote = "",
                 )
             }
@@ -1124,7 +1152,7 @@ class BotEngine(private val ctx: Context) {
             setStatus("😔 Не получилось (#$jobId)")
             BotState.log("[#$jobId] Тех. ошибка: ${err.message}")
             QueueStore.update(ctx, item.id) {
-                it.copy(status = QueueStatus.ERROR, errorNote = human)
+                it.copy(status = QueueStatus.ERROR, errorNote = human, itemState = ItemState.fromError(human).name)
             }
             reporter?.finishError(StatusTextBuilder.buildItemErrorText(jobId, human))
         } finally {
@@ -1182,9 +1210,20 @@ class BotEngine(private val ctx: Context) {
                 answer("Пункт не найден")
                 return
             }
+            val state = ItemState.of(item.itemState, item.status)
+            if (state == ItemState.DONE) {
+                answer("Уже готово")
+                return
+            }
             answer("Повторяю…")
             tgTyping(cfg, chatId)
-            QueueStore.update(ctx, item.id) { it.copy(status = QueueStatus.QUEUED, errorNote = "") }
+            QueueStore.update(ctx, item.id) {
+                it.copy(
+                    status = QueueStatus.QUEUED,
+                    itemState = (StateMachine.retry(state) ?: ItemState.QUEUED).name,
+                    errorNote = "",
+                )
+            }
             val ok = processQueueItem(cfg, item, sendToTelegram = true, statusMsgId = if (cfg.replyStatus) 0L else msgId)
             if (ok) tgDeleteMessage(cfg, chatId, msgId)
             return
@@ -1214,6 +1253,11 @@ class BotEngine(private val ctx: Context) {
             "m:queue" -> {
                 answer()
                 sendOrUpdateQueueSummary(cfg, chatId, msgId, msgId)
+            }
+            "q:more" -> {
+                answer()
+                // v1.9.7: раскрыть список с per-item статусами (§19.9)
+                sendOrUpdateQueueSummary(cfg, chatId, msgId, msgId, expanded = true)
             }
             "m:help" -> {
                 answer()

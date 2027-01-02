@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuite name="com.personal.tiktokmp3bot.telegram.render.MenuBuilderTest" tests="4" skipped="0" failures="0" errors="0" timestamp="2027-01-02T06:50:22" hostname="2i6afnyr3n" time="0.001">
+  <properties/>
+  <testcase name="menuText_hasTitle" classname="com.personal.tiktokmp3bot.telegram.render.MenuBuilderTest" time="0.001"/>
+  <testcase name="backKeyboard_hasMenu" classname="com.personal.tiktokmp3bot.telegram.render.MenuBuilderTest" time="0.0"/>
+  <testcase name="menuKeyboard_hasFourButtons" classname="com.personal.tiktokmp3bot.telegram.render.MenuBuilderTest" time="0.0"/>
+  <testcase name="helpText_hasCapabilities" classname="com.personal.tiktokmp3bot.telegram.render.MenuBuilderTest" time="0.0"/>
+  <system-out><![CDATA[]]></system-out>
+  <system-err><![CDATA[]]></system-err>
+</testsuite>

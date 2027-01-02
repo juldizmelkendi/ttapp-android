@@ -67,7 +67,7 @@ class StatusTextBuilderTest {
         val summary = StatusTextBuilder.buildQueueSummaryText(rows, totalCount = 7, errorCount = 1)
         assertTrue(summary.contains("📥 В очереди треков: 7"))
         assertTrue(summary.contains("⚠️ Ошибок: 1"))
-        assertTrue(summary.contains("1. Artist A — Track One (2:05)"))
+        assertTrue(summary.contains("1. ⏳ Artist A — Track One (2:05)"))
         assertTrue(summary.contains("2. ❌ "))
         assertTrue(summary.contains("…и ещё 2"))
     }
@@ -94,6 +94,22 @@ class StatusTextBuilderTest {
             StatusTextBuilder.QueuePreviewRow(false, "https://vt.tiktok.com/ZS123", "", "", 0),
         )
         val summary = StatusTextBuilder.buildQueueSummaryText(rows, totalCount = 1, errorCount = 0)
-        assertTrue(summary.contains("1. 🔗 https://vt.tiktok.com/ZS123"))
+        assertTrue(summary.contains("1. ⏳ https://vt.tiktok.com/ZS123"))
+    }
+
+    @Test
+    fun buildQueueDetailsTextShowsStateLabelsAndCapsList() {
+        assertEquals("📭 Очередь пуста. Пришли новые ссылки TikTok!", StatusTextBuilder.buildQueueDetailsText(emptyList(), 0, 0))
+
+        val rows = listOf(
+            StatusTextBuilder.QueuePreviewRow(false, "https://vt.tiktok.com/1", "Artist A", "Track One", 125, state = com.personal.tiktokmp3bot.queue.ItemState.RECOGNIZING),
+            StatusTextBuilder.QueuePreviewRow(true, "https://vt.tiktok.com/2", "", "", 0),
+        )
+        val text = StatusTextBuilder.buildQueueDetailsText(rows, totalCount = 25, errorCount = 1, maxShown = 20)
+        assertTrue(text.startsWith("📋 Очередь: 25"))
+        assertTrue(text.contains("⚠️ Ошибок: 1"))
+        assertTrue(text.contains("1. 🔍 Распознаю трек Artist A — Track One (2:05)"))
+        assertTrue(text.contains("2. ❌ Ошибка https://vt.tiktok.com/2"))
+        assertTrue(text.contains("…и ещё 5"))
     }
 }

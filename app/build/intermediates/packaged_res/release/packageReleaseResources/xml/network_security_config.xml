@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- External APIs and media CDNs strictly require HTTPS (Almanac F9). -->
+    <domain-config cleartextTrafficPermitted="false">
+        <domain includeSubdomains="true">telegram.org</domain>
+        <domain includeSubdomains="true">tikwm.com</domain>
+        <domain includeSubdomains="true">tiktok.com</domain>
+        <domain includeSubdomains="true">tiktokcdn.com</domain>
+        <domain includeSubdomains="true">byteoversea.com</domain>
+        <domain includeSubdomains="true">ibyteimg.com</domain>
+        <domain includeSubdomains="true">muscdn.com</domain>
+        <domain includeSubdomains="true">ttwstatic.com</domain>
+        <domain includeSubdomains="true">itunes.apple.com</domain>
+        <domain includeSubdomains="true">audd.io</domain>
+        <domain includeSubdomains="true">shazam.com</domain>
+        <domain includeSubdomains="true">github.com</domain>
+    </domain-config>
+    <!-- LAN Sync HTTP fallback (Android XML has no RFC1918 CIDR rule; LanSyncClient.isPrivateLanHost() enforces private LAN only). -->
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>

@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuite name="com.personal.tiktokmp3bot.telegram.render.StatusTextBuilderTest" tests="8" skipped="0" failures="0" errors="0" timestamp="2027-01-02T06:50:22" hostname="2i6afnyr3n" time="0.03">
+  <properties/>
+  <testcase name="buildStatusTextIncludesGlobalQueueAndUptimeOnlyWhenRelevant" classname="com.personal.tiktokmp3bot.telegram.render.StatusTextBuilderTest" time="0.003"/>
+  <testcase name="buildQueueDetailsTextShowsStateLabelsAndCapsList" classname="com.personal.tiktokmp3bot.telegram.render.StatusTextBuilderTest" time="0.022"/>
+  <testcase name="buildQueueSummaryTextShowsLinkPlaceholderBeforePreview" classname="com.personal.tiktokmp3bot.telegram.render.StatusTextBuilderTest" time="0.001"/>
+  <testcase name="fmtUptimeHandlesMinutesHoursAndNegativeValues" classname="com.personal.tiktokmp3bot.telegram.render.StatusTextBuilderTest" time="0.0"/>
+  <testcase name="buildItemErrorTextIncludesReasonOnlyWhenPresent" classname="com.personal.tiktokmp3bot.telegram.render.StatusTextBuilderTest" time="0.001"/>
+  <testcase name="itemStatusTextPrependsFrameOnlyWhenPresent" classname="com.personal.tiktokmp3bot.telegram.render.StatusTextBuilderTest" time="0.0"/>
+  <testcase name="buildErrorsTextHandlesEmptyAndCapsList" classname="com.personal.tiktokmp3bot.telegram.render.StatusTextBuilderTest" time="0.002"/>
+  <testcase name="buildQueueSummaryTextFormatsEmptyErrorsAndOverflow" classname="com.personal.tiktokmp3bot.telegram.render.StatusTextBuilderTest" time="0.0"/>
+  <system-out><![CDATA[]]></system-out>
+  <system-err><![CDATA[]]></system-err>
+</testsuite>

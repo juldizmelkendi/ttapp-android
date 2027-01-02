@@ -21,8 +21,8 @@ android {
         applicationId = "com.personal.tiktokmp3bot"
         minSdk = 26
         targetSdk = 35
-        versionCode = 23
-        versionName = "1.9.6"
+        versionCode = 24
+        versionName = "1.9.7"
     }
 
     // v1.9.4 (F12): конфигурация подписи объявлена до buildTypes, чтобы release мог её найти.

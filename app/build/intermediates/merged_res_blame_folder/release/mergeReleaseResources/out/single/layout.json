@@ -1,0 +1,14 @@
+[
+    {
+        "merged": "com.personal.tiktokmp3bot.app-mergeReleaseResources-3:/layout/activity_main.xml",
+        "source": "com.personal.tiktokmp3bot.app-main-5:/layout/activity_main.xml"
+    },
+    {
+        "merged": "com.personal.tiktokmp3bot.app-mergeReleaseResources-3:/layout/item_user_card.xml",
+        "source": "com.personal.tiktokmp3bot.app-main-5:/layout/item_user_card.xml"
+    },
+    {
+        "merged": "com.personal.tiktokmp3bot.app-mergeReleaseResources-3:/layout/item_queue_card.xml",
+        "source": "com.personal.tiktokmp3bot.app-main-5:/layout/item_queue_card.xml"
+    }
+]
