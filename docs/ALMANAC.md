@@ -797,7 +797,7 @@ media/интерфейсы; не копировать.
 Переиспользование через общий core/common + интерфейсы; дублирование устраняется
 постепенно (поведение 1:1); расхождения (fmtUptime) сводятся осознанно.
 
-## Статус исполнения (v1.9.3, versionCode 20)
+## Статус исполнения (v1.9.4, versionCode 21)
 
 Закрыто поверх базового `v1.9.1` (`eecd679`):
 - **F1 (декомпозиция `BotEngine.kt`)**: сокращён `1473 → 1357` строк (после `+5` строк `allow_sending_without_reply`). Вынесены чистые модули: `ingest/limiter/RateLimiter.kt`, `ingest/resolver/ShortUrlResolver.kt`, `ingest/sources/CobaltSource.kt`, `telegram/render/ButtonsBuilder.kt`, `telegram/render/StatusTextBuilder.kt`.
@@ -814,10 +814,21 @@ media/интерфейсы; не копировать.
 - **Тесты**: `16` JVM-тест-файлов (`+6`: `RateLimiterTest`, `ButtonsBuilderTest`, `CobaltSourceTest`, `StatusTextBuilderTest`, `ShortUrlResolverTest`, `AppUpdaterVersionTest`).
 - **Документация (ASD-STE100)**: `8` модулей в `docs/en/modules/` (`0` предупреждений по `ste_lint.py` в `#68`).
 
+Закрыто в `v1.9.5`:
+- **F5 (intake)**: ссылки принимаются в очередь без сети (`enqueuePending`, `QueueItem.needsScan`); превью, проверка видео, распознавание и OCR идут в `processQueueItem` (`hydrateItem`). Сообщение юзера удаляется сразу после приёма.
+- **Сводка очереди**: пункт без превью показывается как `🔗 ссылка …`; статусы используют `itemLabel`.
+
+Закрыто в `v1.9.4` (PR #27):
+- **Локализованная метка оригинала**: `RecognitionMatching.isOriginalSoundTitle` (29 фраз, целые слова).
+- **Выбор Shazam/AudD**: вынесен в `recognize/RecognitionSelector.kt` с JVM-тестами; generic-теги не принимаются; при сканировании принимается AudD без Shazam.
+- **F3**: `Thread.sleep` убран из `BotEngine`; пауза retry идёт через `TikTokRateLimiter.backoff`.
+- **F12**: `signingConfigs.release` из env; CI собирает `assembleRelease` (проверка R8) и публикует подписанный APK при наличии секрета `RELEASE_KEYSTORE_BASE64`.
+- **F15**: `security-crypto` обновлён до стабильной `1.1.0`.
+- **F1 (часть)**: `sendAudioFile` вынесен в `telegram/api/TelegramApi.kt`.
+
 Открытый бэклог:
-- `F1`: дальнейшая декомпозиция `BotEngine.kt` (1357) и `MainActivity.kt` (1297).
-- `F3`: `Thread.sleep` в retry-ветке `fetchTikwmHost`.
-- `F12`: release keystore / `signingConfigs` (если потребуется).
-- `F14`: bundled ML Kit ~52 МБ (также кириллица требует отдельной модели/скрипта).
-- `F15`: `security-crypto:1.1.0-alpha06`.
+- `F1`: дальнейшая декомпозиция `BotEngine.kt` (~1360) и `MainActivity.kt` (1319), layout 1580.
+- `F5`/`F7` (часть): per-item статусы и анимация стадий — по плану §19.
+- `F8`: `DEFAULT_AUDD_TOKEN` всё ещё попадает в BuildConfig (решение за владельцем: свой ключ или приватный канал).
+- `F14`: bundled ML Kit ~52 МБ (нужна проверка OCR на устройстве перед переходом на unbundled).
 - CI: обновление устаревших GitHub Actions (Node.js 20 / `setup-java@v4` warnings).

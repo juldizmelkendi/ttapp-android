@@ -71,4 +71,13 @@ class StatusTextBuilderTest {
         assertTrue(summary.contains("2. ❌ "))
         assertTrue(summary.contains("…и ещё 2"))
     }
+
+    @Test
+    fun buildQueueSummaryTextShowsLinkPlaceholderBeforePreview() {
+        val rows = listOf(
+            StatusTextBuilder.QueuePreviewRow(false, "https://vt.tiktok.com/ZS123", "", "", 0),
+        )
+        val summary = StatusTextBuilder.buildQueueSummaryText(rows, totalCount = 1, errorCount = 0)
+        assertTrue(summary.contains("1. 🔗 https://vt.tiktok.com/ZS123"))
+    }
 }

@@ -3,6 +3,10 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
+// v1.9.4 (F12): путь к release-keystore приходит из env; без него release не подписывается.
+val releaseKeystorePath: String = System.getenv("RELEASE_KEYSTORE_PATH").orEmpty()
+val releaseSigningEnabled: Boolean = releaseKeystorePath.isNotBlank() && file(releaseKeystorePath).exists()
+
 android {
     namespace = "com.personal.tiktokmp3bot"
     compileSdk = 35
@@ -17,8 +21,20 @@ android {
         applicationId = "com.personal.tiktokmp3bot"
         minSdk = 26
         targetSdk = 35
-        versionCode = 20
-        versionName = "1.9.3"
+        versionCode = 22
+        versionName = "1.9.5"
+    }
+
+    // v1.9.4 (F12): конфигурация подписи объявлена до buildTypes, чтобы release мог её найти.
+    signingConfigs {
+        if (releaseSigningEnabled) {
+            create("release") {
+                storeFile = file(releaseKeystorePath)
+                storePassword = System.getenv("RELEASE_KEYSTORE_PASSWORD").orEmpty()
+                keyAlias = System.getenv("RELEASE_KEY_ALIAS").orEmpty()
+                keyPassword = System.getenv("RELEASE_KEY_PASSWORD").orEmpty()
+            }
+        }
     }
 
     buildTypes {
@@ -28,6 +44,10 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
+            // v1.9.4 (F12): релизная подпись из env/Secrets, если keystore задан
+            if (releaseSigningEnabled) {
+                signingConfig = signingConfigs.getByName("release")
+            }
         }
     }
     compileOptions {
@@ -48,7 +68,7 @@ dependencies {
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("com.google.android.material:material:1.12.0")
     implementation("androidx.documentfile:documentfile:1.0.1")
-    implementation("androidx.security:security-crypto:1.1.0-alpha06")
+    implementation("androidx.security:security-crypto:1.1.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("com.google.mlkit:text-recognition:16.0.1")

@@ -1,6 +1,6 @@
-# AS-IS (v1.9.3) — краткая карта
+# AS-IS (v1.9.5) — краткая карта
 
-Полный тирдаун: docs/ALMANAC.md (часть I). Здесь — актуальная сводка на `v1.9.3`.
+Полный тирдаун: docs/ALMANAC.md (часть I). Здесь — актуальная сводка на `v1.9.5`.
 
 ## Модули
 - `BotEngine.kt` (root, 1357, `allow_sending_without_reply` во всех 6 reply-вызовах) — оркестратор очереди, Telegram-хендлеров и фолбэков (сокращён с 2024 → 1473 → 1357).
@@ -17,7 +17,7 @@
   - `ingest/resolver/` — `TikTokCookieJar`, `ShortUrlResolver` (`ShortUrlResolverTest`).
   - `ingest/sources/` — `TikwmSource`, `TikTokWebSource`, `CobaltSource` (`error.code` на `4xx/5xx`, `SourceParsersTest`, `CobaltSourceTest`).
   - `media/` — `Downloader`, `FileSaver` (+ тесты).
-  - `recognize/` — `AudioSampler`, `DurationLookup`, `RecognitionEngines`, `RecognitionMatching` (+ тесты).
+  - `recognize/` — `AudioSampler`, `DurationLookup`, `RecognitionEngines`, `RecognitionMatching`, `RecognitionSelector` (+ тесты).
   - `telegram/` — `TelegramApi`, `TypingHeartbeat`, `MessageCleanup`, `MenuBuilder`, `ButtonsBuilder`, `StatusTextBuilder` (+ тесты).
 - Прочие: `AppUpdater`, `UserStore`, `BotState`, `VideoTextRecognizer` (ML Kit OCR + `TikTokCookieJar`/`Referer`), `TrackRecorder`, `SecurePrefs`, `BotConfig`, `UiFeedback`, `ShazamNative`, `lib.rs`.
 
@@ -31,12 +31,23 @@
 - **Тесты**: 16 JVM-тест-файлов в `app/src/test/`.
 - **STE-доки**: 8 модулей в `docs/en/modules/`.
 
+## Закрытые находки (`v1.9.4`)
+- `RecognitionMatching.isOriginalSoundTitle`: локализованная метка оригинала (29 фраз, целые слова).
+- `RecognitionSelector`: единый выбор Shazam/AudD для сканирования и очереди, JVM-тесты.
+- `F3`: `Thread.sleep` убран из `BotEngine` (пауза retry — `TikTokRateLimiter.backoff`).
+- `F12`: `signingConfigs.release` из env; CI собирает `assembleRelease` и публикует подписанный APK при наличии `RELEASE_KEYSTORE_BASE64`.
+- `F15`: `security-crypto:1.1.0` (стабильная).
+
+## Закрытые находки (`v1.9.5`)
+- `F5` (intake): `enqueuePending` ставит ссылку в очередь без сети; сеть и распознавание — в `processQueueItem` (`hydrateItem`).
+
 ## Открытые находки
-- God-файлы: `BotEngine.kt` (1357), `MainActivity.kt` (1297), `activity_main.xml` (1580).
-- `Thread.sleep` в retry-ветке `fetchTikwmHost` (`F3`).
-- `assembleDebug` в CI без release keystore (`F12`), bundled ML Kit ~52 МБ (`F14`), `security-crypto:1.1.0-alpha06` (`F15`).
+- God-файлы: `BotEngine.kt` (~1360), `MainActivity.kt` (1319), `activity_main.xml` (1580).
+- `F8`: `DEFAULT_AUDD_TOKEN` в BuildConfig (ключ из Secret в публичном APK).
+- `F14`: bundled ML Kit ~52 МБ.
+- `TypingHeartbeat`: `Thread.sleep(200)` в цикле heartbeat (фоновый поток).
 
 ## Контракты
-- `QueueItem`: 38 полей, camelCase, паритет с Windows.
+- `QueueItem`: 39 полей (v1.9.5: `needsScan`), camelCase, паритет с Windows (Rust читает неизвестное поле как default).
 - `QueueStatus`: `QUEUED` / `WORKING` / `DONE` / `ERROR`.
 - LAN API: `17845` (`X-Sync-Token`), `17846` (UDP discovery); `ping`/`queue`/`sync`/`config`/`blobs`/`command`.

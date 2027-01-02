@@ -63,6 +63,16 @@ class RateLimiterTest {
     }
 
     @Test
+    fun backoffSleepsThroughInjectedFunction() {
+        val sleeps = mutableListOf<Long>()
+        val limiter = TikTokRateLimiter(sleepFn = { ms -> sleeps.add(ms) })
+        limiter.backoff(1_800L)
+        limiter.backoff(0L)
+        limiter.backoff(-5L)
+        assertEquals(listOf(1_800L), sleeps)
+    }
+
+    @Test
     fun classifiesBlockAndRateLimitMessages() {
         assertTrue(TikTokRateLimiter.isTikTokBlockMsg("HTTP 403 Forbidden"))
         assertTrue(TikTokRateLimiter.isTikTokBlockMsg("Cloudflare captcha check"))
