@@ -69,6 +69,26 @@ class ButtonsBuilderTest {
     }
 
     @Test
+    fun buildQueueKeyboardHasDetailsButton() {
+        val kb = ButtonsBuilder.buildQueueKeyboard(count = 2, errorCount = 0).getJSONArray("inline_keyboard")
+        val row2 = kb.getJSONArray(1)
+        assertEquals("q:more", row2.getJSONObject(1).getString("callback_data"))
+    }
+
+    @Test
+    fun buildQueueDetailsKeyboardHasCollapseAndErrors() {
+        val noErrors = ButtonsBuilder.buildQueueDetailsKeyboard(count = 2, errorCount = 0).getJSONArray("inline_keyboard")
+        assertEquals(3, noErrors.length())
+        val last = noErrors.getJSONArray(2)
+        assertEquals("m:queue", last.getJSONObject(0).getString("callback_data"))
+        assertEquals("m:menu", last.getJSONObject(1).getString("callback_data"))
+
+        val withErrors = ButtonsBuilder.buildQueueDetailsKeyboard(count = 2, errorCount = 1).getJSONArray("inline_keyboard")
+        assertEquals(4, withErrors.length())
+        assertEquals("m:errors", withErrors.getJSONArray(2).getJSONObject(0).getString("callback_data"))
+    }
+
+    @Test
     fun buildEmptyQueueKeyboardHasRefreshAndMenuButtons() {
         val kb = ButtonsBuilder.buildEmptyQueueKeyboard().getJSONArray("inline_keyboard")
         assertEquals(1, kb.length())

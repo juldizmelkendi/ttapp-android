@@ -3,6 +3,7 @@ package com.personal.tiktokmp3bot.ui
 import com.personal.tiktokmp3bot.core.QueueItem
 import com.personal.tiktokmp3bot.core.QueueStatus
 import com.personal.tiktokmp3bot.core.UiFeedback
+import com.personal.tiktokmp3bot.queue.ItemState
 import com.personal.tiktokmp3bot.sync.LanSyncClient
 
 import com.personal.tiktokmp3bot.R
@@ -76,10 +77,12 @@ class QueueAdapter(
             holder.duration.visibility = View.GONE
         }
 
+        // v1.9.7: стадия пункта из богатого состояния (§19.3)
+        val itemState = ItemState.of(item.itemState, item.status)
         holder.status.text = if (item.status == QueueStatus.ERROR && item.errorNote.isNotBlank()) {
-            "Ошибка: ${item.errorNote}"
+            "${itemState.emoji} ${itemState.label}: ${item.errorNote}"
         } else {
-            item.status.label
+            "${itemState.emoji} ${itemState.label}"
         }
         val statusColor = when (item.status) {
             QueueStatus.QUEUED -> R.color.accent_solid

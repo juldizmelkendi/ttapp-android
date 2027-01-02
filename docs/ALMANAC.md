@@ -797,7 +797,7 @@ media/интерфейсы; не копировать.
 Переиспользование через общий core/common + интерфейсы; дублирование устраняется
 постепенно (поведение 1:1); расхождения (fmtUptime) сводятся осознанно.
 
-## Статус исполнения (v1.9.4, versionCode 21)
+## Статус исполнения (v1.9.7, versionCode 24)
 
 Закрыто поверх базового `v1.9.1` (`eecd679`):
 - **F1 (декомпозиция `BotEngine.kt`)**: сокращён `1473 → 1357` строк (после `+5` строк `allow_sending_without_reply`). Вынесены чистые модули: `ingest/limiter/RateLimiter.kt`, `ingest/resolver/ShortUrlResolver.kt`, `ingest/sources/CobaltSource.kt`, `telegram/render/ButtonsBuilder.kt`, `telegram/render/StatusTextBuilder.kt`.
@@ -813,6 +813,11 @@ media/интерфейсы; не копировать.
   - `CobaltSource.kt`: парсинг `error.code` / фрагмента тела на `HTTP 4xx/5xx` вместо голого `HTTP 400`.
 - **Тесты**: `16` JVM-тест-файлов (`+6`: `RateLimiterTest`, `ButtonsBuilderTest`, `CobaltSourceTest`, `StatusTextBuilderTest`, `ShortUrlResolverTest`, `AppUpdaterVersionTest`).
 - **Документация (ASD-STE100)**: `8` модулей в `docs/en/modules/` (`0` предупреждений по `ste_lint.py` в `#68`).
+
+Закрыто в `v1.9.7`:
+- **F5/F7 (богатое состояние)**: `queue/ItemState.kt` (11 стадий, §19.3) и `queue/StateMachine.kt` (переходы, повтор). Пункт хранит `itemState` отдельно от `QueueStatus` — LAN-паритет сохранён (§18).
+- **F5/F7 (раскрываемая сводка, §19.9)**: строки сводки показывают эмодзи стадии; кнопка «📋 Подробнее» (`q:more`) раскрывает список до 20 пунктов с подписью стадии, «◀️ Свернуть» возвращает сводку.
+- **Приложение**: вкладка «Очередь» показывает стадию пункта (`QueueAdapter`).
 
 Закрыто в `v1.9.6`:
 - **F5/F7 (per-item статусы)**: каждый пункт получает своё статус-сообщение у ссылки (`ItemStatusReporter`); кадр анимации раз в секунду (`StatusAnimator`), правки не чаще раза в секунду (`EditThrottle`). Успех — сообщение удаляется; ошибка — остаётся с причиной и кнопкой «🔁 Повторить» (`r:<itemId>`). Если работает per-item статус, общее ack-сообщение в `processMessage` не создаётся. Правки per-item сообщения идут через `EditThrottle`.
@@ -833,7 +838,6 @@ media/интерфейсы; не копировать.
 
 Открытый бэклог:
 - `F1`: дальнейшая декомпозиция `BotEngine.kt` (~1360) и `MainActivity.kt` (1319), layout 1580.
-- `F5`/`F7` (часть): богатый `ItemState`/`StateMachine` (§19.3) и раскрываемые per-item статусы в сводке (§19.9).
 - `F8`: `DEFAULT_AUDD_TOKEN` всё ещё попадает в BuildConfig. Решение владельца: токен пока остаётся, его можно сменить в интерфейсе; когда ключ отзовут — убрать из сборки и пересобрать. Инструкция для юзеров — позже, приложение личное.
 - `F14`: bundled ML Kit ~52 МБ (нужна проверка OCR на устройстве перед переходом на unbundled).
 - CI: обновление устаревших GitHub Actions (Node.js 20 / `setup-java@v4` warnings).
