@@ -1374,9 +1374,10 @@ class BotEngine(private val ctx: Context) {
         }
         tgTyping(cfg, chatId)
 
-        // v1.5.0: мгновенный отклик в Telegram — статус-сообщение, которое правится по ходу
+        // v1.9.6: если пункты получат per-item статус, общее ack-сообщение не нужно
+        val perItemStatus = cfg.replyStatus && (!cfg.queueMode || cfg.autoProcess)
         var statusMsgId = 0L
-        if (cfg.replyStatus) {
+        if (cfg.replyStatus && !perItemStatus) {
             val ack = if (urls.size > 1) "⏳ Принял ссылок: ${urls.size}. Разбираю…" else "⏳ Принял ссылку. Разбираю…"
             runCatching {
                 val res = tgPost(

@@ -16,6 +16,7 @@ class ItemStatusReporter(
     private val onError: (Long, String) -> Unit = { _, _ -> },
     private val clock: () -> Long = { System.currentTimeMillis() },
     private val frameIntervalMs: Long = StatusAnimator.FRAME_INTERVAL_MS,
+    private val minEditIntervalMs: Long = 1000L,
 ) : AutoCloseable {
 
     private val stopLatch = CountDownLatch(1)
@@ -26,6 +27,7 @@ class ItemStatusReporter(
     private var text = ""
     private var lastFrame = ""
     private var finished = false
+    private var throttle: EditThrottle? = null
 
     @Synchronized
     fun start() {
@@ -57,8 +59,12 @@ class ItemStatusReporter(
         if (msgId <= 0L) {
             msgId = send(rendered)
             lastFrame = frame
+            if (msgId > 0L) {
+                val id = msgId
+                throttle = EditThrottle(minEditIntervalMs, clock) { t -> edit(id, t) }
+            }
         } else {
-            edit(msgId, rendered)
+            throttle?.offer(rendered)
             lastFrame = frame
         }
     }
@@ -91,7 +97,7 @@ class ItemStatusReporter(
         val frame = currentFrame()
         if (frame == lastFrame) return
         lastFrame = frame
-        edit(msgId, StatusTextBuilder.itemStatusText(text, frame))
+        throttle?.offer(StatusTextBuilder.itemStatusText(text, frame))
     }
 
     private fun currentFrame(): String =

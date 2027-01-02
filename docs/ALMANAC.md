@@ -815,7 +815,7 @@ media/интерфейсы; не копировать.
 - **Документация (ASD-STE100)**: `8` модулей в `docs/en/modules/` (`0` предупреждений по `ste_lint.py` в `#68`).
 
 Закрыто в `v1.9.6`:
-- **F5/F7 (per-item статусы)**: каждый пункт получает своё статус-сообщение у ссылки (`ItemStatusReporter`); кадр анимации раз в секунду (`StatusAnimator`), правки не чаще раза в секунду (`EditThrottle`). Успех — сообщение удаляется; ошибка — остаётся с причиной и кнопкой «🔁 Повторить» (`r:<itemId>`).
+- **F5/F7 (per-item статусы)**: каждый пункт получает своё статус-сообщение у ссылки (`ItemStatusReporter`); кадр анимации раз в секунду (`StatusAnimator`), правки не чаще раза в секунду (`EditThrottle`). Успех — сообщение удаляется; ошибка — остаётся с причиной и кнопкой «🔁 Повторить» (`r:<itemId>`). Если работает per-item статус, общее ack-сообщение в `processMessage` не создаётся. Правки per-item сообщения идут через `EditThrottle`.
 - **F7 (heartbeat)**: `TypingHeartbeat` ждёт через `CountDownLatch`, без опроса `Thread.sleep(200)`.
 - **F1 (часть)**: вынесены `telegram/action/EditThrottle.kt`, `StatusAnimator.kt`, `ItemStatusReporter.kt` с JVM-тестами и .md.
 
