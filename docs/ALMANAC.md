@@ -814,6 +814,10 @@ media/интерфейсы; не копировать.
 - **Тесты**: `16` JVM-тест-файлов (`+6`: `RateLimiterTest`, `ButtonsBuilderTest`, `CobaltSourceTest`, `StatusTextBuilderTest`, `ShortUrlResolverTest`, `AppUpdaterVersionTest`).
 - **Документация (ASD-STE100)**: `8` модулей в `docs/en/modules/` (`0` предупреждений по `ste_lint.py` в `#68`).
 
+Закрыто в `v1.9.5`:
+- **F5 (intake)**: ссылки принимаются в очередь без сети (`enqueuePending`, `QueueItem.needsScan`); превью, проверка видео, распознавание и OCR идут в `processQueueItem` (`hydrateItem`). Сообщение юзера удаляется сразу после приёма.
+- **Сводка очереди**: пункт без превью показывается как `🔗 ссылка …`; статусы используют `itemLabel`.
+
 Закрыто в `v1.9.4` (PR #27):
 - **Локализованная метка оригинала**: `RecognitionMatching.isOriginalSoundTitle` (29 фраз, целые слова).
 - **Выбор Shazam/AudD**: вынесен в `recognize/RecognitionSelector.kt` с JVM-тестами; generic-теги не принимаются; при сканировании принимается AudD без Shazam.
@@ -824,7 +828,7 @@ media/интерфейсы; не копировать.
 
 Открытый бэклог:
 - `F1`: дальнейшая декомпозиция `BotEngine.kt` (~1360) и `MainActivity.kt` (1319), layout 1580.
-- `F5`/`F6`/`F7` (часть): мгновенный intake без сети в `scanToQueue` ещё не сделан; per-item статусы — по плану §19.
+- `F5`/`F7` (часть): per-item статусы и анимация стадий — по плану §19.
 - `F8`: `DEFAULT_AUDD_TOKEN` всё ещё попадает в BuildConfig (решение за владельцем: свой ключ или приватный канал).
 - `F14`: bundled ML Kit ~52 МБ (нужна проверка OCR на устройстве перед переходом на unbundled).
 - CI: обновление устаревших GitHub Actions (Node.js 20 / `setup-java@v4` warnings).

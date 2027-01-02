@@ -57,6 +57,10 @@ object StatusTextBuilder {
             if (it.isError) {
                 val short = it.tiktokUrl.take(40) + if (it.tiktokUrl.length > 40) "…" else ""
                 "${idx + 1}. ❌ $short"
+            } else if (it.artist.isBlank() && it.title.isBlank()) {
+                // v1.9.5: ссылка принята, превью ещё не готово
+                val short = it.tiktokUrl.take(40) + if (it.tiktokUrl.length > 40) "…" else ""
+                "${idx + 1}. 🔗 $short"
             } else {
                 val d = if (it.durationSec > 0) " (${it.durationSec / 60}:%02d)".format(it.durationSec % 60) else ""
                 "${idx + 1}. ${it.artist} — ${it.title}$d"

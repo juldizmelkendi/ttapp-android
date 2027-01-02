@@ -57,6 +57,8 @@ data class QueueItem(
     val videoTextHint: String = "",
     // v1.9.0: фидбэк пользователя по распознаванию: 0=нет, 1=верно, -1=неверно
     val recognitionFeedback: Int = 0,
+    // v1.9.5: ссылка принята без сети; превью и распознавание будут в обработке (§19.1)
+    val needsScan: Boolean = false,
 ) {
     fun toJson(): JSONObject = JSONObject()
         .put("id", id)
@@ -96,6 +98,7 @@ data class QueueItem(
         .put("fullTrackAttempts", fullTrackAttempts)
         .put("videoTextHint", videoTextHint)
         .put("recognitionFeedback", recognitionFeedback)
+        .put("needsScan", needsScan)
 
     companion object {
         fun fromJson(o: JSONObject): QueueItem {
@@ -140,6 +143,7 @@ data class QueueItem(
                 fullTrackAttempts = o.optString("fullTrackAttempts", ""),
                 videoTextHint = o.optString("videoTextHint", ""),
                 recognitionFeedback = o.optInt("recognitionFeedback", 0),
+                needsScan = o.optBoolean("needsScan", false),
             )
         }
     }
