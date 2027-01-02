@@ -43,6 +43,14 @@ object StatusTextBuilder {
         return sb.toString().trim()
     }
 
+    /** v1.9.6: кадр анимации перед текстом статуса пункта (§19.3, F7). */
+    fun itemStatusText(text: String, frame: String): String =
+        if (frame.isBlank() || text.isBlank()) text else "$frame $text"
+
+    /** v1.9.6: финальный текст ошибки пункта — остаётся в чате с кнопкой «Повторить» (§19.2). */
+    fun buildItemErrorText(jobId: String, reason: String): String =
+        "❌ Не получилось (#$jobId)" + if (reason.isNotBlank()) "\nПричина: $reason" else ""
+
     data class QueuePreviewRow(
         val isError: Boolean,
         val tiktokUrl: String,

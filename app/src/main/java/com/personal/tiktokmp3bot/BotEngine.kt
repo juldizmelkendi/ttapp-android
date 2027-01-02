@@ -19,6 +19,7 @@ import com.personal.tiktokmp3bot.core.common.ErrorCatalog
 import com.personal.tiktokmp3bot.core.common.Format
 import com.personal.tiktokmp3bot.core.common.ScanException
 import com.personal.tiktokmp3bot.telegram.api.TelegramApi
+import com.personal.tiktokmp3bot.telegram.action.ItemStatusReporter
 import com.personal.tiktokmp3bot.telegram.action.TypingHeartbeat
 import com.personal.tiktokmp3bot.telegram.incoming.MessageCleanup
 import com.personal.tiktokmp3bot.telegram.render.ButtonsBuilder
@@ -133,6 +134,46 @@ class BotEngine(private val ctx: Context) {
 
     private fun tgDeleteMessage(cfg: BotConfig, chatId: String, messageId: Long) =
         TelegramApi.tgDeleteMessage(cfg, chatId, messageId)
+
+    /** v1.9.6: per-item статус-сообщение у ссылки (§19.3, F5/F7). Возвращает message_id. */
+    private fun sendItemStatusMessage(cfg: BotConfig, chatId: String, replyToMsgId: Long, text: String): Long {
+        if (cfg.botToken.isBlank() || chatId.isBlank()) return 0L
+        return runCatching {
+            val body = JSONObject()
+                .put("chat_id", chatId)
+                .put("text", text)
+            if (replyToMsgId > 0L) {
+                body.put("reply_to_message_id", replyToMsgId)
+                body.put("allow_sending_without_reply", true)
+            }
+            tgPost(cfg.botToken, "sendMessage", body)
+                .optJSONObject("result")?.optLong("message_id") ?: 0L
+        }.getOrDefault(0L)
+    }
+
+    /** v1.9.6: ошибка пункта остаётся в чате с кнопкой «Повторить» (§19.2). */
+    private fun editStatusWithRetry(cfg: BotConfig, chatId: String, messageId: Long, text: String, itemId: String) {
+        if (cfg.botToken.isBlank() || chatId.isBlank() || messageId <= 0L) return
+        runCatching {
+            val kb = JSONObject().put(
+                "inline_keyboard",
+                JSONArray().put(
+                    JSONArray().put(
+                        JSONObject().put("text", "🔁 Повторить").put("callback_data", "r:$itemId")
+                    )
+                )
+            )
+            tgPost(
+                cfg.botToken,
+                "editMessageText",
+                JSONObject()
+                    .put("chat_id", chatId)
+                    .put("message_id", messageId)
+                    .put("text", text)
+                    .put("reply_markup", kb)
+            )
+        }
+    }
 
     private fun fmtUptime(ms: Long): String = StatusTextBuilder.fmtUptime(ms)
 
@@ -806,8 +847,22 @@ class BotEngine(private val ctx: Context) {
     fun processQueueItem(cfg: BotConfig, item: QueueItem, sendToTelegram: Boolean = true, statusMsgId: Long = 0L): Boolean {
         val jobId = item.jobId
         val canStatus = sendToTelegram && cfg.botToken.isNotBlank() && item.chatId.isNotBlank() && statusMsgId > 0L
+        // v1.9.6: без общего статус-сообщения пункт получает своё (per-item, §19.3)
+        val useOwnStatus = sendToTelegram && cfg.botToken.isNotBlank() && item.chatId.isNotBlank() &&
+            statusMsgId <= 0L && cfg.replyStatus
+        val reporter = if (useOwnStatus) {
+            ItemStatusReporter(
+                send = { text -> sendItemStatusMessage(cfg, item.chatId, item.messageId, text) },
+                edit = { id, text -> tgEditStatus(cfg, item.chatId, id, text) },
+                delete = { id -> tgDeleteMessage(cfg, item.chatId, id) },
+                onError = { id, text -> editStatusWithRetry(cfg, item.chatId, id, text, item.id) },
+            ).also { it.start() }
+        } else null
         fun setStatus(text: String) {
-            if (canStatus) tgEditStatus(cfg, item.chatId, statusMsgId, text)
+            when {
+                reporter != null -> reporter.setText(text)
+                canStatus -> tgEditStatus(cfg, item.chatId, statusMsgId, text)
+            }
         }
         QueueStore.update(ctx, item.id) { it.copy(status = QueueStatus.WORKING, errorNote = "") }
         BotState.setActivity("Скачиваю звук (#$jobId)...")
@@ -1062,6 +1117,7 @@ class BotEngine(private val ctx: Context) {
                 )
             }
             ok = true
+            reporter?.finishSuccess()
         } catch (err: Throwable) {
             BotState.recordError(ctx)
             val human = humanizeError(err)
@@ -1070,8 +1126,9 @@ class BotEngine(private val ctx: Context) {
             QueueStore.update(ctx, item.id) {
                 it.copy(status = QueueStatus.ERROR, errorNote = human)
             }
-
+            reporter?.finishError(StatusTextBuilder.buildItemErrorText(jobId, human))
         } finally {
+            reporter?.close()
             if (BotState.running.value) {
                 BotState.setActivity("Онлайн • жду ссылки TikTok")
             }
@@ -1115,6 +1172,21 @@ class BotEngine(private val ctx: Context) {
             runCatching {
                 tgPost(cfg.botToken, "answerCallbackQuery", JSONObject().put("callback_query_id", cbId))
             }
+            return
+        }
+
+        if (data.startsWith("r:")) {
+            val itemId = data.removePrefix("r:")
+            val item = QueueStore.snapshotAll(ctx).firstOrNull { it.id == itemId && it.deletedAtMs == 0L }
+            if (item == null) {
+                answer("Пункт не найден")
+                return
+            }
+            answer("Повторяю…")
+            tgTyping(cfg, chatId)
+            QueueStore.update(ctx, item.id) { it.copy(status = QueueStatus.QUEUED, errorNote = "") }
+            val ok = processQueueItem(cfg, item, sendToTelegram = true, statusMsgId = if (cfg.replyStatus) 0L else msgId)
+            if (ok) tgDeleteMessage(cfg, chatId, msgId)
             return
         }
 
@@ -1178,7 +1250,7 @@ class BotEngine(private val ctx: Context) {
                         "⏳ Скачиваю ${index + 1} из ${pending.size}: ${itemLabel(item)}",
                         removeKeyboard = true
                     )
-                    if (processQueueItem(cfg, item, sendToTelegram = true, statusMsgId = statusMsgId)) sent++
+                    if (processQueueItem(cfg, item, sendToTelegram = true, statusMsgId = if (cfg.replyStatus) 0L else statusMsgId)) sent++
                 }
                 finishQueueBatch(cfg, chatId, statusMsgId, statusMsgId, sent, pending.size)
             }
@@ -1201,7 +1273,7 @@ class BotEngine(private val ctx: Context) {
                 }
                 tgTyping(cfg, chatId)
                 tgEditStatus(cfg, chatId, statusMsgId, "⏳ Скачиваю: ${itemLabel(latest)}", removeKeyboard = true)
-                val ok = processQueueItem(cfg, latest, sendToTelegram = true, statusMsgId = statusMsgId)
+                val ok = processQueueItem(cfg, latest, sendToTelegram = true, statusMsgId = if (cfg.replyStatus) 0L else statusMsgId)
                 finishQueueBatch(cfg, chatId, statusMsgId, statusMsgId, if (ok) 1 else 0, 1)
             }
             "q:clear" -> {
@@ -1367,7 +1439,7 @@ class BotEngine(private val ctx: Context) {
                 enqueued.forEachIndexed { idx, item ->
                     try {
                         setStatus(if (enqueued.size > 1) "🎧 Обрабатываю ${idx + 1} из ${enqueued.size}…" else "🎧 Обрабатываю ссылку…")
-                        processQueueItem(cfg, item, sendToTelegram = true, statusMsgId = if (cfg.replyStatus) statusMsgId else 0L)
+                        processQueueItem(cfg, item, sendToTelegram = true, statusMsgId = 0L)
                     } catch (err: Throwable) {
                         BotState.log("[#${item.jobId}] Ошибка обработки: ${err.message}")
                     }
