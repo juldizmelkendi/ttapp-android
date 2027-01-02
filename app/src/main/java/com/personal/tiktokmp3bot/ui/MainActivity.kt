@@ -15,36 +15,27 @@ import com.personal.tiktokmp3bot.network.AppUpdater
 import com.personal.tiktokmp3bot.network.UpdateCheckResult
 import com.personal.tiktokmp3bot.sync.LanSyncClient
 import com.personal.tiktokmp3bot.service.BotForegroundService
+import com.personal.tiktokmp3bot.ui.preview.showPreviewDialog
 
 import com.personal.tiktokmp3bot.R
 import com.personal.tiktokmp3bot.BuildConfig
 
 import android.Manifest
-import android.app.Dialog
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
-import android.graphics.drawable.ColorDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
-import android.view.Gravity
 import android.view.View
-import android.view.ViewGroup
-import android.view.Window
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.text.InputType
 import android.widget.EditText
-import android.widget.FrameLayout
-import android.widget.LinearLayout
-import android.widget.MediaController
-import android.widget.TextView
 import android.widget.Toast
-import android.widget.VideoView
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.widget.AppCompatButton
@@ -59,10 +50,6 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
-import java.io.FileOutputStream
-import java.util.concurrent.TimeUnit
-import okhttp3.OkHttpClient
-import okhttp3.Request
 
 class MainActivity : AppCompatActivity() {
     private enum class Tab { BASIC, QUEUE, ADVANCED }
@@ -557,7 +544,7 @@ class MainActivity : AppCompatActivity() {
     private fun setupQueueRecycler() {
         queueAdapter = QueueAdapter(
             scope = lifecycleScope,
-            onPreview = { item -> openPreviewDialog(item) },
+            onPreview = { item -> showPreviewDialog(this, lifecycleScope, item) { engine.refreshStreamUrls(it) } },
             onDownload = { item ->
                 saveConfig()
                 val cfg = BotConfig.load(applicationContext)
@@ -829,260 +816,6 @@ class MainActivity : AppCompatActivity() {
         } catch (_: android.content.ActivityNotFoundException) {
             Toast.makeText(this, "Не найден плеер для открытия MP3", Toast.LENGTH_SHORT).show()
         }
-    }
-
-    private fun openPreviewDialog(item: QueueItem) {
-        val dialog = Dialog(this)
-        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
-        dialog.window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
-
-        val pad = (16 * resources.displayMetrics.density).toInt()
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundResource(R.drawable.bg_hero_card)
-            setPadding(pad, pad, pad, pad)
-        }
-
-        val titleView = TextView(this).apply {
-            text = "${item.artist} — ${item.title}"
-            setTextColor(ContextCompat.getColor(context, R.color.text_primary))
-            textSize = 15f
-            setTypeface(null, Typeface.BOLD)
-            maxLines = 2
-        }
-        val statusView = TextView(this).apply {
-            text = "Загружаю поток для предпросмотра..."
-            setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
-            textSize = 12f
-            setPadding(0, pad / 3, 0, pad / 2)
-        }
-        val videoContainer = FrameLayout(this).apply {
-            setBackgroundColor(Color.BLACK)
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                (380 * resources.displayMetrics.density).toInt()
-            )
-        }
-        val videoView = VideoView(this).apply {
-            layoutParams = FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                Gravity.CENTER
-            )
-            val mc = MediaController(this@MainActivity)
-            mc.setAnchorView(videoContainer)
-            setMediaController(mc)
-        }
-        videoContainer.addView(videoView)
-
-        var externalUrl = item.videoUrl.ifBlank { item.audioUrl }.ifBlank { item.tiktokUrl }
-        val btnRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = pad / 2 }
-        }
-        val browserBtn = AppCompatButton(this).apply {
-            text = "В браузере"
-            isAllCaps = false
-            setBackgroundResource(R.drawable.bg_btn_secondary)
-            setTextColor(ContextCompat.getColor(context, R.color.accent_solid))
-            layoutParams = LinearLayout.LayoutParams(
-                0,
-                (44 * resources.displayMetrics.density).toInt(),
-                1f
-            ).apply { marginEnd = pad / 2 }
-            stateListAnimator = null
-            setOnClickListener {
-                val target = if (externalUrl.startsWith("http")) externalUrl else item.tiktokUrl
-                runCatching { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(target))) }
-                    .onFailure { Toast.makeText(this@MainActivity, "Не удалось открыть ссылку", Toast.LENGTH_SHORT).show() }
-            }
-        }
-        val closeBtn = AppCompatButton(this).apply {
-            text = "Закрыть"
-            isAllCaps = false
-            setBackgroundResource(R.drawable.bg_btn_secondary)
-            setTextColor(ContextCompat.getColor(context, R.color.text_primary))
-            layoutParams = LinearLayout.LayoutParams(
-                0,
-                (44 * resources.displayMetrics.density).toInt(),
-                1f
-            )
-            stateListAnimator = null
-            setOnClickListener {
-                videoView.stopPlayback()
-                dialog.dismiss()
-            }
-        }
-        btnRow.addView(browserBtn)
-        btnRow.addView(closeBtn)
-
-        root.addView(titleView)
-        root.addView(statusView)
-        root.addView(videoContainer)
-        root.addView(btnRow)
-
-        dialog.setContentView(root)
-        dialog.window?.setLayout(
-            (resources.displayMetrics.widthPixels * 0.92).toInt(),
-            ViewGroup.LayoutParams.WRAP_CONTENT
-        )
-        dialog.window?.setGravity(Gravity.CENTER)
-        dialog.setOnDismissListener { videoView.stopPlayback() }
-        dialog.show()
-
-        lifecycleScope.launch {
-            val previewClient = OkHttpClient.Builder()
-                .cookieJar(BotEngine.sharedCookieJar)
-                .connectTimeout(15, TimeUnit.SECONDS)
-                .readTimeout(60, TimeUnit.SECONDS)
-                .followRedirects(true)
-                .build()
-            // v1.4.2: видео -> (при отказе) принудительное обновление ссылок -> ещё раз видео -> звук
-            val local: Pair<File, Boolean>? = withContext(Dispatchers.IO) {
-                runCatching {
-                    val now = System.currentTimeMillis()
-                    var refreshed = false
-                    var fresh = item
-                    if (item.videoUrl.isBlank() || item.audioUrl.isBlank() || now - maxOf(item.updatedAtMs, item.addedAtMs) > 15 * 60_000L) {
-                        // ошибка обновления не должна ломать превью — играем тем, что уже есть
-                        fresh = runCatching { engine.refreshStreamUrls(item) }.getOrDefault(item)
-                        refreshed = true
-                    }
-                    val firstVideo = fresh.videoUrl.takeIf { it.isNotBlank() }
-                        ?.let { downloadPreviewFile(previewClient, it, item.jobId, true) }
-                    if (firstVideo != null) return@runCatching (firstVideo to true)
-                    // v1.4.3: одно обновление ссылок (если ещё не делали) + один повтор видео без запрета
-                    // «та же ссылка» — повторный запрос может вернуть рабочий URL после кулдауна tikwm
-                    if (!refreshed) {
-                        fresh = runCatching { engine.refreshStreamUrls(fresh) }.getOrDefault(fresh)
-                    }
-                    val retryVideo = fresh.videoUrl.takeIf { it.isNotBlank() }
-                        ?.let { downloadPreviewFile(previewClient, it, item.jobId, true) }
-                    if (retryVideo != null) return@runCatching (retryVideo to true)
-                    val audio = fresh.audioUrl.takeIf { it.isNotBlank() }
-                        ?.let { downloadPreviewFile(previewClient, it, item.jobId, false) }
-                    if (audio != null) return@runCatching (audio to false)
-                    null
-                }.getOrNull()
-            }
-            if (local != null) {
-                videoView.setVideoURI(Uri.fromFile(local.first))
-                videoView.setOnPreparedListener {
-                    statusView.text = if (local.second) "Видео из кеша на устройстве"
-                    else "Видео недоступно — играет только звук"
-                    videoView.start()
-                }
-            } else {
-                // запасной путь: прямой поток без скачивания
-                val streamUrl = withContext(Dispatchers.IO) {
-                    runCatching {
-                        val fresh = runCatching { engine.refreshStreamUrls(item) }.getOrDefault(item)
-                        fresh.videoUrl.ifBlank { fresh.audioUrl }
-                    }.getOrDefault("")
-                }
-                if (streamUrl.isBlank()) {
-                    statusView.text = "Не удалось получить ссылку на видео"
-                    return@launch
-                }
-                externalUrl = streamUrl
-                val streamHeaders = mutableMapOf(
-                    "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-                    "Accept" to "*/*",
-                )
-                val shost = runCatching { Uri.parse(streamUrl).host?.lowercase() ?: "" }.getOrDefault("")
-                if (shost.contains("tiktok") || shost.contains("byteoversea") || shost.contains("ibyteimg")) {
-                    streamHeaders["Referer"] = "https://www.tiktok.com/"
-                }
-                val ck = BotEngine.cookieHeaderFor(streamUrl)
-                if (ck.isNotBlank()) streamHeaders["Cookie"] = ck
-                videoView.setVideoURI(Uri.parse(streamUrl), streamHeaders)
-                videoView.setOnPreparedListener {
-                    statusView.text = "Потоковый предпросмотр"
-                    videoView.start()
-                }
-            }
-            videoView.setOnErrorListener { _, _, _ ->
-                statusView.text = "Не удалось воспроизвести — попробуй нажать ↓ MP3"
-                true
-            }
-        }
-    }
-
-    /** v1.4.2: скачать файл предпросмотра в кеш с заголовками. Имя зависит от URL, видео и звук не смешиваются. */
-    private fun downloadPreviewFile(client: OkHttpClient, url: String, jobId: String, isVideo: Boolean): File? {
-        val dir = File(cacheDir, "preview").apply { mkdirs() }
-        val safeJob = jobId.ifBlank { "preview" }
-        val kind = if (isVideo) "video" else "audio"
-        val ext = if (isVideo) "mp4" else "mp3"
-        val key = Integer.toHexString(url.hashCode())
-        val out = File(dir, "preview_${safeJob}_${kind}_$key.$ext")
-        if (out.exists() && out.length() > 10_000L && (!isVideo || hasMp4Header(out))) return out
-        // убрать старые файлы этого job (прошлый формат кеша и старые ссылки)
-        runCatching {
-            dir.listFiles()?.filter {
-                it != out && (it.name.startsWith("preview_${safeJob}_") || it.name == "preview_${safeJob}.bin")
-            }?.forEach { it.delete() }
-        }
-        val limit = 90L * 1024L * 1024L
-        // v1.4.3: Referer TikTok только для CDN TikTok; рабочим ссылкам tikwm он мешает (403)
-        val host = runCatching { Uri.parse(url).host?.lowercase() ?: "" }.getOrDefault("")
-        val needsTikTokReferer = host.contains("tiktok") || host.contains("tiktokcdn") || host.contains("byteoversea") || host.contains("ibyteimg")
-        val req = Request.Builder()
-            .url(url)
-            .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
-            .header("Accept", "*/*")
-            .apply { if (needsTikTokReferer) header("Referer", "https://www.tiktok.com/") }
-            .get()
-            .build()
-        return try {
-            client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) {
-                    BotState.log("[#$safeJob] Превью $kind HTTP ${resp.code} ($host)")
-                    return null
-                }
-                val body = resp.body ?: return null
-                if (body.contentLength() > limit) return null
-                var total = 0L
-                body.byteStream().use { input ->
-                    FileOutputStream(out).use { output ->
-                        val buf = ByteArray(64 * 1024)
-                        while (true) {
-                            val n = input.read(buf)
-                            if (n <= 0) break
-                            total += n
-                            if (total > limit) {
-                                out.delete()
-                                return null
-                            }
-                            output.write(buf, 0, n)
-                        }
-                    }
-                }
-                if (total <= 10_000L || (isVideo && !hasMp4Header(out))) {
-                    out.delete()
-                    return null
-                }
-                out
-            }
-        } catch (_: Throwable) {
-            out.delete()
-            null
-        }
-    }
-
-    /** v1.4.2: настоящий mp4 начинается с «ftyp» на смещении 4 (а не HTML-страница или звук). */
-    private fun hasMp4Header(file: File): Boolean {
-        return runCatching {
-            if (file.length() < 12L) return false
-            java.io.FileInputStream(file).use { input ->
-                val head = ByteArray(12)
-                if (input.read(head) < 8) return false
-                String(head, 4, 4, Charsets.ISO_8859_1) == "ftyp"
-            }
-        }.getOrDefault(false)
     }
 
     override fun onResume() {
