@@ -797,7 +797,11 @@ media/интерфейсы; не копировать.
 Переиспользование через общий core/common + интерфейсы; дублирование устраняется
 постепенно (поведение 1:1); расхождения (fmtUptime) сводятся осознанно.
 
-## Статус исполнения (v1.9.7, versionCode 24)
+## Статус исполнения (v1.9.8, versionCode 25)
+
+Закрыто в `v1.9.8`:
+- **F1 (декомпозиция `MainActivity.kt`)**: сокращён `1319 → 1065` строк. Диалог предпросмотра вынесен в `ui/preview/PreviewDialog.kt`, кеш предпросмотра и проверка mp4-заголовка — в `ui/preview/PreviewCache.kt` (JVM-тест `PreviewCacheTest`).
+- **CI (альманах §27)**: Actions обновлены до версий с Node 24 — `checkout@v7`, `setup-java@v6`, `setup-python@v7`, `upload-artifact@v7`, `gradle/actions/setup-gradle@v6`, `softprops/action-gh-release@v3`, `gitleaks-action@v3`.
 
 Закрыто поверх базового `v1.9.1` (`eecd679`):
 - **F1 (декомпозиция `BotEngine.kt`)**: сокращён `1473 → 1357` строк (после `+5` строк `allow_sending_without_reply`). Вынесены чистые модули: `ingest/limiter/RateLimiter.kt`, `ingest/resolver/ShortUrlResolver.kt`, `ingest/sources/CobaltSource.kt`, `telegram/render/ButtonsBuilder.kt`, `telegram/render/StatusTextBuilder.kt`.
@@ -837,7 +841,7 @@ media/интерфейсы; не копировать.
 - **F1 (часть)**: `sendAudioFile` вынесен в `telegram/api/TelegramApi.kt`.
 
 Открытый бэклог:
-- `F1`: дальнейшая декомпозиция `BotEngine.kt` (~1360) и `MainActivity.kt` (1319), layout 1580.
+- `F1`: дальнейшая декомпозиция `BotEngine.kt` (~1500) и `MainActivity.kt` (1065), layout 1580.
 - `F8`: `DEFAULT_AUDD_TOKEN` всё ещё попадает в BuildConfig. Решение владельца: токен пока остаётся, его можно сменить в интерфейсе; когда ключ отзовут — убрать из сборки и пересобрать. Инструкция для юзеров — позже, приложение личное.
 - `F14`: bundled ML Kit ~52 МБ (нужна проверка OCR на устройстве перед переходом на unbundled).
-- CI: обновление устаревших GitHub Actions (Node.js 20 / `setup-java@v4` warnings).
+- CI: обновление устаревших GitHub Actions (Node.js 20) — сделано в v1.9.8.
