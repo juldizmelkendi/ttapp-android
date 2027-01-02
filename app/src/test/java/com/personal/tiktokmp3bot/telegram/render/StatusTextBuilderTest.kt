@@ -73,6 +73,22 @@ class StatusTextBuilderTest {
     }
 
     @Test
+    fun itemStatusTextPrependsFrameOnlyWhenPresent() {
+        assertEquals("⠋ ⬇️ Скачиваю звук", StatusTextBuilder.itemStatusText("⬇️ Скачиваю звук", "⠋"))
+        assertEquals("⬇️ Скачиваю звук", StatusTextBuilder.itemStatusText("⬇️ Скачиваю звук", ""))
+        assertEquals("", StatusTextBuilder.itemStatusText("", "⠋"))
+    }
+
+    @Test
+    fun buildItemErrorTextIncludesReasonOnlyWhenPresent() {
+        assertEquals(
+            "❌ Не получилось (#A1B2)\nПричина: нет звука",
+            StatusTextBuilder.buildItemErrorText("A1B2", "нет звука")
+        )
+        assertEquals("❌ Не получилось (#A1B2)", StatusTextBuilder.buildItemErrorText("A1B2", ""))
+    }
+
+    @Test
     fun buildQueueSummaryTextShowsLinkPlaceholderBeforePreview() {
         val rows = listOf(
             StatusTextBuilder.QueuePreviewRow(false, "https://vt.tiktok.com/ZS123", "", "", 0),

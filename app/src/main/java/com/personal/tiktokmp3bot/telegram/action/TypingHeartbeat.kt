@@ -3,7 +3,8 @@ package com.personal.tiktokmp3bot.telegram.action
 import com.personal.tiktokmp3bot.core.BotConfig
 import com.personal.tiktokmp3bot.telegram.api.TelegramApi
 import org.json.JSONObject
-import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 /**
  * v1.9.2: UX-канон (§19.3, F7) — «печатает…» не гаснет через ~5с.
@@ -13,9 +14,9 @@ import java.util.concurrent.atomic.AtomicBoolean
 object TypingHeartbeat {
 
     fun start(cfg: BotConfig, chatId: String): AutoCloseable {
-        val stop = AtomicBoolean(false)
+        val stop = CountDownLatch(1)
         val t = Thread {
-            while (!stop.get()) {
+            while (true) {
                 runCatching {
                     TelegramApi.tgPost(
                         cfg.botToken,
@@ -23,15 +24,13 @@ object TypingHeartbeat {
                         JSONObject().put("chat_id", chatId).put("action", "typing")
                     )
                 }
-                var waited = 0
-                while (waited < 4000 && !stop.get()) {
-                    runCatching { Thread.sleep(200) }
-                    waited += 200
-                }
+                // v1.9.6: ожидание остановки без опроса Thread.sleep(200)
+                val stopped = runCatching { stop.await(4000, TimeUnit.MILLISECONDS) }.getOrDefault(true)
+                if (stopped) break
             }
         }
         t.isDaemon = true
         t.start()
-        return AutoCloseable { stop.set(true) }
+        return AutoCloseable { stop.countDown() }
     }
 }
